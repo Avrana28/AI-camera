@@ -3,14 +3,19 @@
 
 Tries the RTSP credentials first, then reports what the camera supports.
 Does NOT touch the LLM server.
+
+Credentials are read from the environment — never hardcode them here:
+    CAMERA_IP    camera host, e.g. 192.168.1.50
+    CAMERA_USER  camera account user (the local RTSP account for Tapo)
+    CAMERA_PASS  that account's password
 """
+import os
 import sys
 
-HOST = "192.168.1.146"
-CANDIDATE_CREDS = [
-    ("kernCamera", "AICameraProject"),  # RTSP creds
-    ("admin", "AICameraProject"),
-]
+HOST = os.environ.get("CAMERA_IP", "").strip()
+_USER = os.environ.get("CAMERA_USER", "").strip()
+_PASS = os.environ.get("CAMERA_PASS", "").strip()
+CANDIDATE_CREDS = [(_USER, _PASS)] if _USER and _PASS else []
 
 def try_login(user, password):
     from pytapo import Tapo
@@ -19,6 +24,10 @@ def try_login(user, password):
     return tapo, info
 
 def main():
+    if not HOST or not CANDIDATE_CREDS:
+        print("[!] Set CAMERA_IP / CAMERA_USER / CAMERA_PASS in the environment "
+              "before running this probe (e.g. via python/.env or your shell).")
+        return 1
     tapo = None
     for user, pw in CANDIDATE_CREDS:
         try:
