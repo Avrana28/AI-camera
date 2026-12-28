@@ -2,7 +2,8 @@
 
 Synthesizes speech with Piper neural voices (Italian + English) and plays it
 back either on the local PC speakers (sounddevice) or through the camera's
-built-in speaker (pytapo Talk, G.711 A-law @ 8 kHz mono).
+built-in speaker: the audio is written to a temporary MP3 that pytapo's Talk
+session streams to the camera (8 kHz mono A-law MPEG-TS).
 
 Language selection:
   * ``TTS_VOICE`` env var forces a specific voice (a language code ``it``/``en``
@@ -29,6 +30,28 @@ from pathlib import Path
 import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_env(path: str | None = None) -> None:
+    """Minimal .env loader; never overrides variables already in the environment.
+
+    main.py does not source .env itself, so tts.py loads it for the camera
+    credentials (CAMERA_IP, TAPO_PASS, TAPO_PASS_CLOUD, ...).
+    """
+    path = path or os.path.join(_HERE, ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            os.environ.setdefault(key.strip(), val.strip().strip("\"'"))
+
+
+_load_env()
+
 MODEL_DIR = os.environ.get("TTS_MODEL_DIR", os.path.join(_HERE, "models"))
 
 # language code -> piper voice id (downloaded flat into MODEL_DIR)
@@ -61,29 +84,31 @@ them their there here now good morning evening night welcome help answer
 """.split())
 
 # --- camera speaker (pytapo Talk) ------------------------------------------
-# One cached Tapo client per camera host. pytapo's control API calls are
+# One cached Tapo client per credential set. pytapo's control API calls are
 # synchronous, so a client is safe to reuse across asyncio.run() sessions.
 _tapo_cache: dict = {}
 _tapo_lock = threading.Lock()
 
 
-def _get_tapo(host: str, user: str, password: str):
-    """Return a cached pytapo Tapo client for *host* (created on first use).
+def _get_tapo(host: str, user: str, password: str,
+              cloud_password: str = ""):
+    """Return a cached pytapo Tapo client (created on first use).
 
-    pytapo's TPAP (PAKE v2) transport always logs in as the literal username
-    ``admin`` (its module constant ``CAMERA_USER``) and hashes it for the
-    pake_register handshake, regardless of the ``user`` argument given to
-    ``Tapo()``. That is exactly what the camera's "Third-Party Compatibility"
-    mode expects: ``admin`` together with the TP-Link cloud password. So no
-    username override is needed here — we let pytapo use its ``admin`` default.
+    ``cloud_password`` (the TP-Link account password) is required by the
+    media-session API that Talk playback uses — ``example.py`` passes it and
+    that is the combination the camera accepts. pytapo's TPAP transport
+    always logs in as the literal username ``admin`` regardless of the
+    ``user`` argument, which is what the camera's "Third-Party Compatibility"
+    mode expects.
     """
+    key = (host, user, password, cloud_password)
     with _tapo_lock:
-        tapo = _tapo_cache.get(host)
+        tapo = _tapo_cache.get(key)
         if tapo is None:
             from pytapo import Tapo
 
-            tapo = Tapo(host, user, password)
-            _tapo_cache[host] = tapo
+            tapo = Tapo(host, user, password, cloudPassword=cloud_password)
+            _tapo_cache[key] = tapo
         return tapo
 
 
@@ -234,23 +259,25 @@ class PiperTTS:
     def play_camera(self, pcm: np.ndarray, sr: int) -> bool:
         """Play PCM through the camera speaker via pytapo Talk.
 
-        Writes the PCM to a temp WAV and lets pytapo's ``Talk.play`` decode it
-        to 8 kHz G.711 A-law and stream it at the correct rate (with a short
-        lead-in so the speaker warms up before the audio). Requires the
-        ``CAMERA_IP`` / ``CAMERA_PASS`` env vars; ``CAMERA_USER`` is optional
-        and defaults to ``admin`` (the username Third-Party Compatibility mode
-        expects). ``CAMERA_LEAD_IN_S`` (default 1.0) tunes the warm-up silence.
+        Writes the PCM to a temporary MP3 and lets pytapo's ``Talk.play``
+        decode it to 8 kHz G.711 A-law and stream it at the correct rate
+        (with a short lead-in so the speaker warms up before the audio).
+        Credentials come from the environment, like ``example.py``:
+        ``CAMERA_IP`` (required), ``TAPO_PASS`` (camera account password)
+        and ``TAPO_PASS_CLOUD`` (TP-Link cloud password; falls back to
+        ``CAMERA_PASS``). ``CAMERA_USER`` is optional and defaults to
+        ``admin``; ``CAMERA_LEAD_IN_S`` (default 1.0) tunes the warm-up.
         """
         if pcm.size == 0:
             return False
         host = os.environ.get("CAMERA_IP", "").strip()
-        # Third-Party Compatibility mode logs in as "admin" with the TP-Link
-        # cloud password, so CAMERA_USER is optional and defaults to "admin".
         user = os.environ.get("CAMERA_USER", "").strip() or "admin"
-        password = os.environ.get("CAMERA_PASS", "").strip()
-        if not (host and password):
-            print("[tts] camera target requested but CAMERA_IP/CAMERA_PASS "
-                  "are unset — skipping camera playback")
+        password = os.environ.get("TAPO_PASS", "").strip()
+        cloud_pass = (os.environ.get("TAPO_PASS_CLOUD", "").strip()
+                      or os.environ.get("CAMERA_PASS", "").strip())
+        if not (host and password and cloud_pass):
+            print("[tts] camera target requested but CAMERA_IP / TAPO_PASS / "
+                  "TAPO_PASS_CLOUD are unset — skipping camera playback")
             return False
         try:
             import asyncio
@@ -260,14 +287,25 @@ class PiperTTS:
             print(f"[tts] pytapo not available for camera playback: {exc}")
             return False
 
-        fd, path = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
+        tmpdir = tempfile.mkdtemp(prefix="tapo_tts_")
+        wav_path = os.path.join(tmpdir, "tts.wav")
+        mp3_path = os.path.join(tmpdir, "tts.mp3")
         try:
-            with wave.open(path, "wb") as w:
+            # 1) PCM -> temp WAV -> temp MP3 (Talk plays any ffmpeg-readable
+            # media file; MP3 matches the verified manual-playback path).
+            with wave.open(wav_path, "wb") as w:
                 w.setnchannels(1)
                 w.setsampwidth(2)
                 w.setframerate(sr)
                 w.writeframes(pcm.tobytes())
+            conv = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", wav_path,
+                 "-acodec", "libmp3lame", "-q:a", "4", mp3_path],
+                capture_output=True, timeout=60)
+            if conv.returncode != 0 or not os.path.exists(mp3_path):
+                err = conv.stderr.decode(errors="replace")[:200]
+                print(f"[warn] WAV->MP3 conversion failed: {err}")
+                return False
             lead_in = float(os.environ.get("CAMERA_LEAD_IN_S", "1.0"))
 
             # Build the Tapo client *before* entering the event loop. Its
@@ -275,22 +313,20 @@ class PiperTTS:
             # pytapo's own internal loop (run_until_complete), which cannot run
             # while another loop is active in this thread. Talk.getMediaSession
             # is fine because pytapo dispatches it via asyncio.to_thread.
-            tapo = _get_tapo(host, user, password)
+            tapo = _get_tapo(host, user, password, cloud_pass)
 
             async def _run() -> None:
                 async with Talk(tapo) as talk:
-                    await talk.play(path, lead_in_seconds=lead_in)
+                    await talk.play(mp3_path, lead_in_seconds=lead_in)
 
             asyncio.run(_run())
+            print("[tts] played on camera speaker")
             return True
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] camera playback failed: {exc}")
             return False
         finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     # ----------------------------------------------------- camera (A-law)
     def to_alaw_8k(self, pcm: np.ndarray, sr: int) -> bytes:

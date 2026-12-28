@@ -23,8 +23,9 @@ text-to-speech all run on the local machine.
   downloaded to `python/models/` on first run.
 - **LLM** — any OpenAI-compatible server (`/v1/chat/completions`).
 - **Text-to-speech** — Piper neural voices, Italian/English auto-detected from
-  the reply. Plays on the PC by default; camera talkback via pytapo is
-  experimental.
+  the reply. Plays on the PC by default; with `TTS_TARGET=camera` the audio is
+  written to a temporary MP3 and streamed to the camera's speaker via pytapo's
+  Talk session.
 - **Hand detection** — MediaPipe hand landmarker prints `✋ Hands detected`
   (a side channel usable for gestures).
 
@@ -121,7 +122,9 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `TTS_ENABLED` | `1` | `0` disables spoken output |
 | `TTS_TARGET` | `pc` | `pc` \| `camera` \| `both` |
 | `TTS_VOICE` | *(auto)* | `it`, `en`, or a full voice id like `it_IT-paola-medium` |
-| `CAMERA_IP` / `CAMERA_USER` / `CAMERA_PASS` | — | Camera account; used for talkback (`TTS_TARGET=camera`) and `probe_tapo.py` |
+| `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
+| `CAMERA_PASS` | — | Camera password; `probe_tapo.py`, and fallback cloud password for talkback |
+| `TAPO_PASS` / `TAPO_PASS_CLOUD` | — | Talk playback (`TTS_TARGET=camera`): camera local account password and TP-Link cloud password (same values as `python/example.py`) |
 
 ## Run
 
@@ -147,12 +150,16 @@ python/say "Ciao, come stai?"
 - The `onnxruntime` telemetry warning at startup is harmless.
 - If the LLM server lists several models, always set `LLM_MODEL` explicitly —
   auto-detect takes the first entry, which may be unloaded/wrong.
-- Camera talkback (`TTS_TARGET=camera`) is experimental on Tapo hardware;
-  PC playback is the reliable path.
-- `python/.env` is loaded by `say.py` but **not** by `main.py` — export the
-  variables in your shell, or start `main.py` from a wrapper that sources it.
 
+- Camera talkback (`TTS_TARGET=camera`) writes a temporary MP3 and streams it
+  through pytapo's Talk session (verified on the Tapo TC70). It needs the
+  `ffmpeg` CLI on PATH and cleans up its temp files after each reply.
+- `python/.env` is loaded by `say.py` and `tts.py`, but **not** by `main.py` —
+  export `RTSP_URL` / `LLM_MODEL` in your shell (or source the file), or start
+  `main.py` from a wrapper that does. Camera credentials for talkback are read
+  from `.env` automatically.
 
 *(context)
-I was playing around with a local instance of Qwen4 and I wanted to test its capabilities; I started this project and I never continued, from the tests I did it all seam to kind of work.
+I was playing around with a local instance of Qwen4 and I wanted to test its capabilities; I started this project
+and I never continued, from the tests I did it all seam to kind of work.
 If you want to fork make it better or just use it I hope you enjoy I should have used the right license for that
