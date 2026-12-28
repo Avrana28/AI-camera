@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Speak text on this machine's speakers.
+#   Usage:  python/say "Hello world"
+#           python/say --lang it "Ciao, come stai?"
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$here/.venv/bin/python" "$here/say.py" "$@"

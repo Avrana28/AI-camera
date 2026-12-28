@@ -1,0 +1,36 @@
+[project]
+name = "smart-camera-pipeline"
+version = "0.1.0"
+description = "RTSP C-bridge with openWakeWord and OpenCV processing"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+
+dependencies = [
+    # Audio & Wake Word Detection
+    # NOTE: openwakeword >=0.5 hard-depends on tflite-runtime on Linux, which
+    # only ships cp310/cp311 wheels -> uninstallable on Python 3.12+.
+    # 0.4.x bundles the pretrained .onnx models and exposes the same
+    # wakeword_model_paths API, so we pin to the newest 3.12-compatible line.
+    "numpy>=1.24.0",
+    "openwakeword>=0.4.0,<0.5",
+    "onnxruntime>=1.15.0",
+    "scipy>=1.10.0",
+    # Speech-to-text for the wake-word assistant: CTranslate2 reimplementation
+    # of Whisper, run on CPU (int8). First run downloads the model weights into
+    # python/models/ (override size with the WHISPER_MODEL env var).
+    "faster-whisper>=1.0.0,<2",
+    # Utilities & Helpers
+    "requests>=2.28.0",
+    "tqdm>=4.65.0",
+    # Computer Vision (opencv-contrib-python is a superset of opencv-python
+    # and is what mediapipe depends on; both install the `cv2` module)
+    "opencv-contrib-python>=4.8.0",
+    # Hand / gesture recognition.
+    # 1.x ships platform-specific `py3-none-manylinux` wheels (no CPython ABI
+    # lock-in) and drops the legacy `mp.solutions` API in favour of the Tasks
+    # API (mediapipe.tasks.python.vision.HandLandmarker).
+    "mediapipe>=1.5.0,<2",
+    "piper-tts>=1.9.2",
+    "sounddevice>=0.5.6",
+    "pytapo>=3.4.46",
+]

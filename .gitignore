@@ -1,0 +1,11 @@
+*.so
+
+*#
+
+*~
+
+.tools
+python/.scratch
+.env
+python/__pycache__
+python/models
