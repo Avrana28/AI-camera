@@ -1,3 +1,4 @@
+# Disclaimer this project was made by AI *(go at the end for more context)
 # Local AI Voice Assistant for IP Cameras
 
 A fully local voice assistant that runs against an RTSP IP camera (developed on a
@@ -150,3 +151,8 @@ python/say "Ciao, come stai?"
   PC playback is the reliable path.
 - `python/.env` is loaded by `say.py` but **not** by `main.py` — export the
   variables in your shell, or start `main.py` from a wrapper that sources it.
+
+
+*(context)
+I was playing around with a local instance of Qwen4 and I wanted to test its capabilities; I started this project and I never continued, from the tests I did it all seam to kind of work.
+If you want to fork make it better or just use it I hope you enjoy I should have used the right license for that
