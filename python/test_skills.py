@@ -7,14 +7,16 @@ No audio, no network, no camera — pure logic.  Run:
 
 Covers: invocation parsing (all accepted forms + junk rejection), argument
 validation/coercion, dispatch error paths, the TimerManager (scheduling,
-expiry, cap, cancel), the rendered skills prompt, the clock skill (Italian
-time/date formatting, the day-granularity date line), ringtone target
-routing (TTS_TARGET), and ringtone stop (ring sessions, duration cap,
+expiry, cap, cancel), absolute-time resolution ("timer per le 17" / alarms,
+daily repeat + reschedule), the rendered skills prompt, the clock skill
+(Italian time/date formatting, the day-granularity date line), ringtone
+target routing (TTS_TARGET), and ringtone stop (ring sessions, duration cap,
 thumbs-up gesture geometry).
 """
 
 import sys
 import time
+from datetime import datetime, timedelta
 
 import clock
 import skills
@@ -265,7 +267,8 @@ def test_manager() -> None:
 def test_prompt() -> None:
     section = skills.render_prompt()
     check("prompt mentions SKILL protocol", "SKILL:" in section)
-    for name in ("timer_set", "timer_list", "timer_cancel", "current_time"):
+    for name in ("timer_set", "alarm_set", "timer_list", "timer_cancel",
+                 "current_time"):
         check(f"prompt lists {name}", f"- {name}" in section)
     check("prompt has rules", "Never invent skill names" in section)
 
@@ -337,6 +340,126 @@ def test_clock() -> None:
     check("system prompt has date line", "Today is" in prompt, prompt[:200])
     check("date line before skills section",
           prompt.index("Today is") < prompt.index("## Skills"))
+
+
+# --------------------------------------------------------------------------
+# Absolute-time timers & alarms ("timer per le 17", sveglie, repeat_daily)
+# --------------------------------------------------------------------------
+
+def test_absolute() -> None:
+    """resolve_target math, fmt_at_it, absolute-mode dispatch, daily-alarm
+    reschedule — all offline (resolve_target takes an injectable now)."""
+    # --- resolve_target: next-occurrence semantics --------------------------
+    now = datetime(2026, 12, 29, 16, 0, 0)  # Tuesday
+    target, secs = timers.resolve_target(17, 0, False, now)
+    check("17:00 still ahead today",
+          target == datetime(2026, 12, 29, 17, 0) and secs == 3600,
+          f"{target} {secs}")
+    target, secs = timers.resolve_target(17, 0, False,
+                                         now + timedelta(minutes=90))
+    check("17:00 already passed -> tomorrow",
+          target == datetime(2026, 12, 30, 17, 0)
+          and secs == 23 * 3600 + 30 * 60,
+          f"{target} {secs}")
+    target, secs = timers.resolve_target(17, 0, False,
+                                         datetime(2026, 12, 29, 17, 0, 0))
+    check("exactly at 17:00 -> strictly future (tomorrow)",
+          target == datetime(2026, 12, 30, 17, 0) and secs == 86400,
+          f"{target} {secs}")
+    target, secs = timers.resolve_target(9, 0, True,
+                                         datetime(2026, 12, 29, 8, 0))
+    check("tomorrow flag wins over today's still-ahead 9:00",
+          target == datetime(2026, 12, 30, 9, 0) and secs == 25 * 3600,
+          f"{target} {secs}")
+    target, secs = timers.resolve_target(0, 0, True,
+                                         datetime(2026, 12, 29, 23, 59))
+    check("23:59 -> tomorrow 00:00 in 60 s",
+          target == datetime(2026, 12, 30, 0, 0) and secs == 60,
+          f"{target} {secs}")
+    target, secs = timers.resolve_target(0, 0, False,
+                                         datetime(2026, 12, 29, 0, 0, 30))
+    check("00:00:30 -> tomorrow 00:00 (24 h - 30 s)",
+          target == datetime(2026, 12, 30, 0, 0) and secs == 24 * 3600 - 30,
+          f"{target} {secs}")
+    for h, m in ((24, 0), (0, 60), (-1, 0), (17, 90)):
+        try:
+            timers.resolve_target(h, m, False, now)
+            check(f"resolve_target rejects hour={h} minute={m}", False)
+        except ValueError:
+            check(f"resolve_target rejects hour={h} minute={m}", True)
+
+    # --- fmt_at_it ------------------------------------------------------------
+    check("fmt_at_it 17:00 -> 'alle 17'", timers.fmt_at_it(17, 0) == "alle 17")
+    check("fmt_at_it 7:30 -> 'alle 7 e 30'",
+          timers.fmt_at_it(7, 30) == "alle 7 e 30")
+    check("fmt_at_it 0:00 -> 'a mezzanotte'",
+          timers.fmt_at_it(0, 0) == "a mezzanotte")
+
+    # --- cap raised to 48 h (covers 'tomorrow 23:59' set at 00:00:30) --------
+    check("cap is 48 h", timers.MAX_DURATION_S == 48 * 3600)
+    tm_cap = timers.TimerManager()
+    ok, _ = tm_cap.add(timers.MAX_DURATION_S, "cap")
+    check("48 h accepted", ok)
+    ok, text = tm_cap.add(timers.MAX_DURATION_S + 1, "over")
+    check("over 48 h rejected", not ok and "48 ore" in text, repr(text))
+
+    # --- dispatch through the registry (module-level manager, cleaned up) ----
+    r = skills.execute("timer_set", {"hour": 17, "label": "pasta"})
+    check("timer_set hour -> ok, names label + time",
+          r.ok and "pasta" in r.text and "alle 17" in r.text
+          and "suonerà" in r.text, repr(r.text))
+    r = skills.execute("timer_set", {"seconds": 60, "hour": 17})
+    check("timer_set duration + hour -> error",
+          not r.ok and "entrambi" in r.text, repr(r.text))
+    r = skills.execute("timer_set", {"hour": 25})
+    check("timer_set hour 25 -> error", not r.ok, repr(r.text))
+    r = skills.execute("timer_cancel", {"label": "pasta"})
+    check("timer_cancel after absolute set",
+          r.ok and "annullato" in r.text, repr(r.text))
+
+    r = skills.execute("alarm_set", {})
+    check("alarm_set without hour -> error", not r.ok, repr(r.text))
+    r = skills.execute("alarm_set", {"hour": 7, "label": "risveglio"})
+    check("alarm_set ok",
+          r.ok and "Sveglia risveglio" in r.text and "suonerà" in r.text,
+          repr(r.text))
+    r = skills.execute("timer_list", {})
+    check("timer_list shows the alarm",
+          r.ok and "Sveglia risveglio" in r.text, repr(r.text))
+    r = skills.execute("alarm_set", {"hour": 7, "repeat_daily": True,
+                                     "label": "palestra"})
+    check("alarm_set repeat_daily ok", r.ok and "ogni giorno" in r.text,
+          repr(r.text))
+    r = skills.execute("timer_list", {})
+    check("list shows daily alarm", "ogni giorno alle 7" in r.text,
+          repr(r.text))
+    r = skills.execute("timer_cancel", {"label": "risveglio"})
+    check("alarm cancel -> 'annullata'", r.ok and "annullata" in r.text,
+          repr(r.text))
+    r = skills.execute("timer_cancel", {"label": "palestra"})
+    check("daily alarm cancel ok", r.ok and "annullata" in r.text,
+          repr(r.text))
+    for t in timers._timers.active():  # leave the module manager empty
+        timers._timers.cancel(t["id"])
+    r = skills.execute("timer_list", {})
+    check("manager empty again", "nessun timer" in r.text.lower(),
+          repr(r.text))
+
+    # --- daily alarm reschedules itself on ring ------------------------------
+    tm = timers.TimerManager(max_timers=2)
+    ok, _ = tm.add(1.0, "fisico", kind="allarme", at_hm=(6, 45), repeat=True)
+    check("daily alarm add ok", ok)
+    time.sleep(1.1)
+    due = tm.poll_due()
+    check("daily alarm fired with repeat flag",
+          len(due) == 1 and due[0]["repeat"] and due[0]["kind"] == "allarme"
+          and "è ora" in due[0]["announce_text"], repr(due))
+    check("daily alarm rescheduled (still 1 active)", len(tm) == 1)
+    rem = tm.active()[0]["remaining"]
+    check("rescheduled ~24 h away", rem > 6 * 3600, str(rem))
+    ok, text = tm.cancel_label("fisico")
+    check("daily alarm cancel_label", ok and "annullata" in text,
+          repr(text))
 
 
 # --------------------------------------------------------------------------
@@ -475,7 +598,8 @@ def test_ring_stop() -> None:
 
 def main() -> int:
     for fn in (test_parse, test_validate, test_execute, test_manager,
-               test_prompt, test_clock, test_ring_routing, test_ring_stop):
+               test_prompt, test_clock, test_absolute, test_ring_routing,
+               test_ring_stop):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print(f"\n{'ALL PASS' if not FAILURES else f'{len(FAILURES)} FAILURE(S): {FAILURES}'}")

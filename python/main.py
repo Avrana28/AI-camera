@@ -1015,11 +1015,15 @@ def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -
         if timers is not None:
             for fired in timers.poll_due():
                 label = fired.get("label", "")
-                what = f"Timer '{label}'" if label else "Timer"
+                if fired.get("kind") == "allarme":
+                    what = f"Sveglia '{label}'" if label else "Sveglia"
+                    extra = " — ogni giorno" if fired.get("repeat") else ""
+                else:
+                    what = (f"Timer '{label}'" if label else "Timer") + " scaduto"
+                    extra = f" ({timers.fmt_duration(fired['seconds'])})"
                 ring = _resolve_ringtone()
                 if ring and _ring_on_targets(tts, ring):
-                    print(f"⏰ {what} scaduto "
-                          f"({timers.fmt_duration(fired['seconds'])}) — "
+                    print(f"⏰ {what}{extra} — "
                           f"🔔 {os.path.basename(ring)} [{TTS_TARGET}]")
                 else:
                     _announce(tts, speaking, fired["announce_text"])

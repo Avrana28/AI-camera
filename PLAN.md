@@ -1,15 +1,14 @@
 # PLAN — Voice assistant working doc
 
-**Branch:** `time-skill` (at `09467cf`, the skills/timers commit — shared with
-`timers` and `skill-making`; `main` = `c20f245`). The earlier
+**Branch:** `timers` (at `90031d4`, the time & date awareness commit — shared
+with `time-skill` and `skill-making`; `main` = `c20f245`). The earlier
 `transcription-fix` work (§§1–10) was merged into main by the user.
-**Current goal (§13):** time & date awareness — the assistant can query the
-clock and answer time-sensitive questions.
+**Current goal (§14):** absolute-time timers & alarms — "timer per le 17",
+sveglie with daily repeat; the skill does the calendar math.
 
-**Uncommitted right now** (verified, compile-checked, 87 unit checks pass —
-user approved 2026-12-29, "Lets commit and push"): `M python/main.py`, `M python/skills.py`,
-`M python/test_skills.py`, `M README.md`, `M PLAN.md` (this file),
-`?? python/clock.py`.
+**Working tree:** clean — the §14 work is committed on `timers` (user chose
+"commit only" on 2026-12-29: **push on hold**). Verified: compile-checked,
+121 unit checks pass, live 4/4 LLM check OK, credential scan clean.
 
 ---
 
@@ -491,6 +490,55 @@ runs → **the result is spoken verbatim**, there is no tool loop):
 | `python/test_skills.py` | `test_clock()` — formatters (all special cases), date line (Tue/Sun fixtures), registration/dispatch, system-prompt integration; prompt-lists check extended to `current_time` (**87 checks, all pass**) |
 | `README.md` | Features bullet, layout row `python/clock.py`, `TIMERS_ENABLED` row, `current_time` skills-table row, new "Time & date awareness" subsection |
 
+### 14. Absolute-time timers & alarms (round 28, branch `timers`)
+
+User directive (2026-12-29): *"Now we are back in the timers branch, we should
+add the possibility to give a date/time to set a time like 'imposta un timer
+per le cinque del pomeriggio' it does the math with the date and sets up the
+timer, same with an allarm"*.
+
+The model knows today's date (the §13 date line) but not the hour, and there
+is no tool loop, so the calendar math for "le cinque del pomeriggio" cannot
+live in the prompt — it lives in the skill. The division of labour is
+unchanged: the model converts the spoken time into arguments, the skill
+resolves them against the clock.
+
+- **`resolve_target(hour, minute, tomorrow, now=None)`** (pure, injectable
+  `now` for tests): next-occurrence semantics — today's HH:MM if still ahead,
+  tomorrow's otherwise; `tomorrow` forces tomorrow. Always strictly future, so
+  the wait is always < 48 h. `MAX_DURATION_S` raised 24 h → 48 h so "domani
+  alle 23:59" set just after midnight never fails. `fmt_at_it` renders the
+  spoken time ("alle 17", "a mezzanotte").
+- **`timer_set` gains absolute mode**: `hour`/`minute`/`tomorrow` alongside
+  `seconds`/`minutes` (mixing the two → honest error "…non entrambi.").
+  **`alarm_set`** is new: the same handler plus `repeat_daily`. Kind-aware
+  confirmations: "Timer pasta impostato: suonerà oggi alle 17." / "Sveglia
+  lavoro impostata: suonerà per la prima volta domani alle 7, poi ogni giorno
+  alla stessa ora."
+- **Daily alarms reschedule at ring time** with wall-clock arithmetic
+  (`(now + 1 day).replace(hour=…, minute=…)`), so they survive DST changes;
+  the pushed wait is always < 48 h, inside the cap. Alarms use the same
+  ringtone machinery and target routing; the spoken fallback is "Sveglia X —
+  è ora!" and the terminal line marks repeats ("— ogni giorno"). One heap, one
+  `timer_list` ("Attivi: Timer pasta (tra 5 minuti), Sveglia X (ogni giorno
+  alle 7, tra 14 ore)."), one `timer_cancel` ("Sveglia X annullata." vs
+  "Timer X annullato.").
+- **Live verification** (2026-12-29): 4/4 against the running llama.cpp
+  server — model detection prefers the `loaded` Qwen4-35B-A3B (no 27B load
+  triggered). "le cinque del pomeriggio" → `timer_set {hour: 17}`; "sveglia
+  … le sette del mattino, tutti i giorni" → `alarm_set {hour: 7,
+  repeat_daily: true}`; "le 17 e mezza di domani" → `timer_set {hour: 17,
+  minute: 30, tomorrow: true}`; "mezzogiorno" → `alarm_set {hour: 12}`.
+
+**Files (committed on branch `timers`, push on hold per user — 2026-12-29):**
+
+| file | change |
+|------|--------|
+| `python/timers.py` | rewritten — `resolve_target`/`fmt_at_it`, 48 h cap, kind-aware manager (heap tuple + `add(kind, at_hm, repeat)`), daily reschedule in `poll_due`, shared `_set_absolute` handler, new `alarm_set` registration, kind-aware list/cancel texts |
+| `python/main.py` | expiry branch kind-aware: "Sveglia 'X'" + "— ogni giorno" for repeats; timer output byte-identical to before |
+| `python/test_skills.py` | `test_absolute()` — `resolve_target` fixtures (fixed `now`), `fmt_at_it`, 48 h cap, dispatch incl. the mixing-mode error, daily-reschedule on a private manager (**121 checks, all pass** — 87 previous + 34 new, no regressions) |
+| `README.md` | Features bullet, layout row, skills table (`timer_set` two-mode, new `alarm_set` row, list/cancel mention alarms), new "Time-of-day timers & alarms" subsection |
+
 ## Verification done
 
 - [x] All touched files compile (`python -m py_compile`).
@@ -745,3 +793,7 @@ Voice assistant: medium Whisper STT, TTS routing fix, thinking policy, hot-swap 
       "Che ore sono?"
 - [x] **Commit** (user approval 2026-12-29: "Lets commit and push") —
       branch `time-skill`, credential scan clean
+- [x] **Absolute-time timers & alarms** (round 28, §14): "timer per le 17" /
+      sveglie con `repeat_daily` — implemented, 121 unit checks pass, live
+      4/4 LLM check OK — committed on `timers` (user: "commit only", push on
+      hold), credential scan clean

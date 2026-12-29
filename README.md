@@ -29,8 +29,9 @@ text-to-speech all run on the local machine.
   another one.
 - **LLM** — any OpenAI-compatible server (`/v1/chat/completions`).
 - **Skills** — the model can *act*, not just chat: it invokes registered
-  skills (timers and the clock out of the box — real timers that ring on
-  expiry, plus time/date awareness). The registry is rendered into the
+  skills (timers, alarms and the clock out of the box — real timers and
+  alarms that ring on a countdown or at a specific time like "le cinque del
+  pomeriggio", plus time/date awareness). The registry is rendered into the
   system prompt automatically; adding a capability = one module + one
   import. See [Skills](#skills-harness).
 - **Text-to-speech** — Piper neural voices, Italian/English auto-detected from
@@ -50,7 +51,7 @@ text-to-speech all run on the local machine.
 | `python/main.py` | the assistant pipeline (ctypes bridge to the C library) |
 | `python/tts.py` | Piper TTS backends (PC playback / camera talkback) |
 | `python/skills.py` | Skills harness: registry, prompt rendering, invocation parser, dispatcher |
-| `python/timers.py` | Timer skills (`timer_set` / `timer_list` / `timer_cancel`) + in-process scheduler |
+| `python/timers.py` | Timer & alarm skills (`timer_set` / `alarm_set` / `timer_list` / `timer_cancel`) + in-process scheduler |
 | `python/clock.py` | Clock skill (`current_time`) + the day-granularity date line for the system prompt |
 | `python/ringtones/` | Timer-expiry ringtone(s) — first audio file plays on expiry, routed per `TTS_TARGET` (`TIMER_SOUND` overrides) |
 | `python/test_skills.py` | Offline tests for the harness and the timer skills |
@@ -150,8 +151,8 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `TTS_TARGET` | `pc` | `pc` \| `camera` \| `both` — output for voice replies **and** the timer ringtone |
 | `TTS_VOICE` | *(auto)* | `it`, `en`, or a full voice id like `it_IT-paola-medium` |
 | `TIMERS_ENABLED` | `1` | `0` disables the skills system (no skills registered and no date line; model keeps the "I can't do that" honesty) |
-| `TIMERS_MAX` | `8` | Max concurrent timers (1 s – 24 h each) |
-| `TIMER_SOUND` | *(auto)* | Ringtone path for timer expiry; auto = first audio file in `python/ringtones/`, fallback = spoken announcement |
+| `TIMERS_MAX` | `8` | Max concurrent timers/alarms (1 s – 48 h each) |
+| `TIMER_SOUND` | *(auto)* | Ringtone path for timer/alarm expiry; auto = first audio file in `python/ringtones/`, fallback = spoken announcement |
 | `TIMER_RING_MAX_S` | `600` | Hard cap on ringtone duration — a forgotten ring stops itself after this many seconds (`0` = no cap) |
 | `HAND_STOP_HOLD_S` | `0.4` | How long a thumbs-up must be held (while ringing) to stop the ringtone |
 | `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
@@ -216,23 +217,25 @@ bare `{"skill": …}` objects, and leaked native tool-call blocks
 
 | Skill | Args | What it does |
 | --- | --- | --- |
-| `timer_set` | `seconds` or `minutes`, optional `label` | Sets a timer (1 s – 24 h); on expiry a ringtone plays, routed per `TTS_TARGET` like the voice |
-| `timer_list` | — | Lists active timers by name with remaining time |
-| `timer_cancel` | `label` (optional) | Cancels one timer by its label; omit it only when exactly one timer is active |
+| `timer_set` | `seconds` or `minutes` (countdown), or `hour` (+ `minute`, `tomorrow`) for a specific time; optional `label` | Sets a timer — 1 s – 48 h; on expiry a ringtone plays, routed per `TTS_TARGET` like the voice |
+| `alarm_set` | `hour` (+ `minute`, `tomorrow`, `repeat_daily`), optional `label` | Sets an alarm at a specific time; `repeat_daily` rings it every day at the same hour until cancelled |
+| `timer_list` | — | Lists active timers and alarms by name with remaining time |
+| `timer_cancel` | `label` (optional) | Cancels one timer or alarm by its label; omit it only when exactly one is active |
 | `current_time` | — | Speaks the current local time and date ("Sono le 16 e 59, martedì 29 dicembre 2026"); the only way the model learns the hour |
 
-Timers live in the assistant process (lost on restart), are capped by
-`TIMERS_MAX` (default 8), and the worker polls for expiry every ~250 ms even
-while idle — the ringtone never waits for a wake word. Timers are identified
-by **label**, never by an internal number (the ids count up forever and mean
-nothing): no spoken text carries one. On expiry the first audio file in
-`python/ringtones/` (or `TIMER_SOUND`) plays **on the speakers `TTS_TARGET`
-enables**, in background threads so a long file never blocks the worker: on
-the PC via `pw-play`/`paplay`/`ffplay`, on the camera by streaming the file
-straight through pytapo's Talk session (`python/tts.py`, `play_camera_file` —
-no PCM round-trip); `both` rings simultaneously. If no ringtone file is
-found the assistant falls back to announcing "Timer pasta scaduto" through
-the normal TTS path.
+Timers and alarms live in the assistant process (lost on restart), share the
+`TIMERS_MAX` cap (default 8), and the worker polls for expiry every ~250 ms
+even while idle — the ringtone never waits for a wake word. Timers and alarms
+are identified by **label**, never by an internal number (the ids count up
+forever and mean nothing): no spoken text carries one. On expiry the first
+audio file in `python/ringtones/` (or `TIMER_SOUND`) plays **on the speakers
+`TTS_TARGET` enables**, in background threads so a long file never blocks the
+worker: on the PC via `pw-play`/`paplay`/`ffplay`, on the camera by streaming
+the file straight through pytapo's Talk session (`python/tts.py`,
+`play_camera_file` — no PCM round-trip); `both` rings simultaneously. If no
+ringtone file is found the assistant falls back to announcing the event
+through the normal TTS path ("Timer pasta scaduto — impostato 10 minuti fa."
+/ "Sveglia risveglio — è ora!").
 
 A ringing timer is **stoppable**: hold a steady thumbs-up toward the camera
 (`HAND_STOP_HOLD_S`, default 0.4 s) and the ring cuts out on every speaker,
@@ -262,6 +265,24 @@ pieces give it time awareness:
 
 Both follow the host's local timezone, so the assistant tells the time where
 it actually is.
+
+### Time-of-day timers & alarms
+
+"Imposta un timer per le cinque del pomeriggio" works end to end: the model
+converts the spoken time into `hour`/`minute` arguments and the *skill* does
+the calendar math — the model only knows today's date (the prompt's date
+line), not the hour, and there is no tool loop. `timers.resolve_target()`
+picks the next occurrence — today's HH:MM if it is still ahead, tomorrow's
+otherwise — and `tomorrow: true` forces tomorrow. The wait is therefore
+always under 48 h, which is also the per-item cap (`MAX_DURATION_S`).
+
+Daily alarms (`alarm_set` with `repeat_daily: true`) reschedule themselves
+for the next day at ring time with wall-clock arithmetic, so they survive DST
+changes and keep ringing until cancelled ("annulla la sveglia"). Timers and
+alarms share one manager, one list and one cancel, and the same ringtone
+machinery; only the spoken text differs — "Timer pasta impostato: suonerà
+oggi alle 17." vs "Sveglia lavoro impostata: suonerà per la prima volta
+domani alle 7, poi ogni giorno alla stessa ora."
 
 ### Adding a skill
 
