@@ -1,4 +1,8 @@
-# Disclaimer this project was made by AI *(go at the end for more context)
+# Disclaimer this project was made by AI
+I was playing around with a local instance of Qwen4 and I wanted to test its capabilities; I started this project
+and I never continued, from the tests I did it all seam to kind of work.
+If you want to fork make it better or just use it I hope you enjoy I should have used the right license for that
+
 # Local AI Voice Assistant for IP Cameras
 
 A fully local voice assistant that runs against an RTSP IP camera (developed on a
@@ -29,9 +33,10 @@ text-to-speech all run on the local machine.
   another one.
 - **LLM** — any OpenAI-compatible server (`/v1/chat/completions`).
 - **Skills** — the model can *act*, not just chat: it invokes registered
-  skills (timers, alarms and the clock out of the box — real timers and
-  alarms that ring on a countdown or at a specific time like "le cinque del
-  pomeriggio", plus time/date awareness). The registry is rendered into the
+  skills (timers, alarms, the clock and web search out of the box — real
+  timers and alarms that ring on a countdown or at a specific time like "le
+  cinque del pomeriggio", time/date awareness, and news/research questions
+  answered from a local searXNG instance). The registry is rendered into the
   system prompt automatically; adding a capability = one module + one
   import. See [Skills](#skills-harness).
 - **Text-to-speech** — Piper neural voices, Italian/English auto-detected from
@@ -53,8 +58,9 @@ text-to-speech all run on the local machine.
 | `python/skills.py` | Skills harness: registry, prompt rendering, invocation parser, dispatcher |
 | `python/timers.py` | Timer & alarm skills (`timer_set` / `alarm_set` / `timer_list` / `timer_cancel`) + in-process scheduler |
 | `python/clock.py` | Clock skill (`current_time`) + the day-granularity date line for the system prompt |
+| `python/websearch.py` | Web search skill (`web_search`) — queries the local searXNG instance; results are summarised by a follow-up LLM call |
 | `python/ringtones/` | Timer-expiry ringtone(s) — first audio file plays on expiry, routed per `TTS_TARGET` (`TIMER_SOUND` overrides) |
-| `python/test_skills.py` | Offline tests for the harness and the timer skills |
+| `python/test_skills.py` | Offline tests for the harness, the timer skills and the web search skill |
 | `python/say.py`, `python/say` | standalone "say anything" CLI (TTS testing) |
 | `python/probe_tapo.py` | diagnostic: Tapo auth + two-way-audio capability |
 | `python/test_pipeline.py` | offline pipeline test |
@@ -154,6 +160,7 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `TIMERS_MAX` | `8` | Max concurrent timers/alarms (1 s – 48 h each) |
 | `TIMER_SOUND` | *(auto)* | Ringtone path for timer/alarm expiry; auto = first audio file in `python/ringtones/`, fallback = spoken announcement |
 | `TIMER_RING_MAX_S` | `600` | Hard cap on ringtone duration — a forgotten ring stops itself after this many seconds (`0` = no cap) |
+| `SEARXNG_URL` | `http://127.0.0.1:8888` | Base URL of the local searXNG instance used by the `web_search` skill (JSON API) |
 | `HAND_STOP_HOLD_S` | `0.4` | How long a thumbs-up must be held (while ringing) to stop the ringtone |
 | `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
 | `CAMERA_PASS` | — | Camera password; `probe_tapo.py`, and fallback cloud password for talkback |
@@ -211,7 +218,9 @@ sentence before the line ("Subito, lo imposto."), but the prompt forbids it
 from predicting or simulating skill results — what you hear always comes from
 a real execution. `TOOL:` is accepted as an alias, and fenced JSON blocks,
 bare `{"skill": …}` objects, and leaked native tool-call blocks
-(`<function=name>…</function>`) are parsed as fallbacks.
+(`<function=name>…</function>`, `{{function_call=name(…)}}`, `{{name: {…}}`
+for registered names) are parsed as fallbacks — the deployed model changes
+formats between runs, so the parser covers every shape observed in the wild.
 
 ### Built-in skills
 
@@ -222,6 +231,7 @@ bare `{"skill": …}` objects, and leaked native tool-call blocks
 | `timer_list` | — | Lists active timers and alarms by name with remaining time |
 | `timer_cancel` | `label` (optional) | Cancels one timer or alarm by its label; omit it only when exactly one is active |
 | `current_time` | — | Speaks the current local time and date ("Sono le 16 e 59, martedì 29 dicembre 2026"); the only way the model learns the hour |
+| `web_search` | `query` (required), `category?`, `time_range?`, `max_results?` | Searches the local searXNG instance for news/research; the results are summarised by a follow-up LLM call, and the summary is spoken and kept in history |
 
 Timers and alarms live in the assistant process (lost on restart), share the
 `TIMERS_MAX` cap (default 8), and the worker polls for expiry every ~250 ms
@@ -283,6 +293,21 @@ alarms share one manager, one list and one cancel, and the same ringtone
 machinery; only the spoken text differs — "Timer pasta impostato: suonerà
 oggi alle 17." vs "Sveglia lavoro impostata: suonerà per la prima volta
 domani alle 7, poi ogni giorno alla stessa ora."
+
+### Web search (searXNG)
+
+"Che news ci sono oggi?" works against a **local searXNG instance**
+(`SEARXNG_URL`, default `http://127.0.0.1:8888`, JSON API): the `web_search`
+skill queries it (`category=news` + `time_range=day` for freshness; the
+model's natural phrasings like `today` or `last_week` are normalised onto
+`day`/`week`/`month`/`year`). The raw digest is **not** read out — a follow-up
+LLM call turns it into a short spoken answer in Italian that names the
+sources and never reads URLs. The summary is what gets spoken *and* what
+enters the conversation history, so follow-ups ("e per domani?") stay
+grounded in the results. Failures stay honest: if searXNG is down, returns a
+malformed response, or finds nothing, the assistant says so instead of
+inventing news; if the summarisation call itself fails, a fixed fallback
+message is spoken rather than raw result lists.
 
 ### Adding a skill
 
@@ -360,8 +385,3 @@ plus the mean word recall of the new config.
   export `RTSP_URL` / `LLM_MODEL` in your shell (or source the file), or start
   `main.py` from a wrapper that does. Camera credentials for talkback are read
   from `.env` automatically.
-
-*(context)
-I was playing around with a local instance of Qwen4 and I wanted to test its capabilities; I started this project
-and I never continued, from the tests I did it all seam to kind of work.
-If you want to fork make it better or just use it I hope you enjoy I should have used the right license for that

@@ -1,14 +1,16 @@
 # PLAN — Voice assistant working doc
 
-**Branch:** `timers` (at `90031d4`, the time & date awareness commit — shared
-with `time-skill` and `skill-making`; `main` = `c20f245`). The earlier
-`transcription-fix` work (§§1–10) was merged into main by the user.
-**Current goal (§14):** absolute-time timers & alarms — "timer per le 17",
-sveglie with daily repeat; the skill does the calendar math.
+**Branch:** `online-search` (from `abab633` on `timers` — the absolute-time
+timers & alarms commit; `main` = `c20f245`). The earlier `transcription-fix`
+work (§§1–10) was merged into main by the user.
+**Current goal (§15):** web search skill — the model queries a local searXNG
+instance (`:8888`) for news/research; results are summarised by a follow-up
+LLM call and the summary is spoken + kept in history.
 
-**Working tree:** clean — the §14 work is committed on `timers` (user chose
-"commit only" on 2026-12-29: **push on hold**). Verified: compile-checked,
-121 unit checks pass, live 4/4 LLM check OK, credential scan clean.
+**Working tree:** clean — the §15 work is committed and pushed on
+`online-search` (user approval 2026-12-29: "commit and push"). Verified:
+compile-checked, 162 unit checks pass, live 3-stage check green (real searXNG
++ real LLM), credential scan clean. `timers` was already pushed (`abab633`).
 
 ---
 
@@ -539,6 +541,61 @@ resolves them against the clock.
 | `python/test_skills.py` | `test_absolute()` — `resolve_target` fixtures (fixed `now`), `fmt_at_it`, 48 h cap, dispatch incl. the mixing-mode error, daily-reschedule on a private manager (**121 checks, all pass** — 87 previous + 34 new, no regressions) |
 | `README.md` | Features bullet, layout row, skills table (`timer_set` two-mode, new `alarm_set` row, list/cancel mention alarms), new "Time-of-day timers & alarms" subsection |
 
+### 15. Web search skill — local searXNG (round 31, branch `online-search`)
+
+User request (2026-12-29): *"I have on the same machine: localhost:8888 a
+searXNG point that respond json, I would like to expose it to the model in a
+search skill so I can ask it for news or research + triggering more message
+context for this kind of request"*.
+
+Design: the skill returns the **raw digest as material**, never as the spoken
+answer — a `followup` flag on `SkillResult` tells the assistant to make one
+follow-up LLM call that turns the material into a short spoken Italian answer
+(naming sources, never reading URLs). The summary is what gets spoken *and*
+what enters history, so follow-ups stay grounded in the results.
+
+- **`python/websearch.py`** (new): `SEARXNG_URL` env (default
+  `http://127.0.0.1:8888`); `fetch_results()` GETs `/search?q=…&format=json`
+  (+ `categories`, `time_range`), raises on bad shape; `format_digest()`
+  builds a numbered plain-text digest (title / snippet ≤ 350 chars / url /
+  publishedDate); `_web_search()` validates query / category / time_range /
+  max_results (clamp 1..10), maps natural phrasings (`today`, `last_week`, …)
+  onto day/week/month/year, and reports transport errors, malformed responses
+  and empty result sets honestly. Registers the `web_search` skill.
+- **`python/skills.py`**: `SkillResult.followup` flag; the parser gained two
+  leak forms observed live from the deployed Qwen4-35B — `{{function_call=name(…)}}`
+  and `{{name: {…}}}` (registry-guarded, so template artefacts like
+  `{{agent_response: …}}` stay ignored). The model's output format varies run
+  to run (SKILL:, `<function=…>`, both `{{…}}` forms, artefacts) — all real
+  shapes parse now.
+- **`python/main.py`**: `_summarize_result()` (one-shot LLM call; strips a
+  smuggled SKILL invocation from the summary) and `_dispatch_skill_call()`
+  (runs the skill; for `followup` results speaks the summary, or an honest
+  fallback message if the summarisation call fails). The worker stores the
+  spoken summary in history.
+- **`python/test_skills.py`**: `test_websearch()` (pure digest/formatting +
+  handler with monkeypatched `fetch_results`: passthrough, coercions, alias
+  normalisation, caps, all failure paths) and `test_search_followup()`
+  (summary spoken, prompt content, history identity, LLM failure → fallback,
+  skill-only summary → fallback, smuggled skill stripped). **162 checks, all
+  pass.**
+- **Live verification** (2026-12-29, real searXNG + real LLM, 3 stages,
+  FAILURES: 0): direct `skills.execute` → real digest with the followup flag;
+  `_dispatch_skill_call` → fluent Italian summary citing Meteo Giuliacci /
+  Sky TG24 / iLMeteo, no URLs read out; `ask_llm` picks `web_search` for
+  "Che news ci sono oggi sul meteo?".
+
+**Files (committed + pushed on `online-search`, 2026-12-29 — user: "commit
+and push"):**
+
+| file | change |
+|------|--------|
+| `python/websearch.py` | new — searXNG client, digest formatting, `web_search` skill with honest failure paths |
+| `python/skills.py` | `followup` flag + two new parser leak forms (`{{function_call=…}}`, `{{name: …}}`) |
+| `python/main.py` | `_summarize_result` / `_dispatch_skill_call` follow-up path |
+| `python/test_skills.py` | `test_websearch` + `test_search_followup` (162 checks) |
+| `README.md` | Features bullet, layout row, `SEARXNG_URL` env row, parser fallback list, skills table row, new "Web search (searXNG)" subsection |
+
 ## Verification done
 
 - [x] All touched files compile (`python -m py_compile`).
@@ -797,3 +854,8 @@ Voice assistant: medium Whisper STT, TTS routing fix, thinking policy, hot-swap 
       sveglie con `repeat_daily` — implemented, 121 unit checks pass, live
       4/4 LLM check OK — committed on `timers` (user: "commit only", push on
       hold), credential scan clean
+- [x] **Web search skill (searXNG)** (round 31, §15): `web_search` skill +
+      follow-up summarisation (summary spoken + kept in history) —
+      implemented, 162 unit checks pass, live 3-stage check green (real
+      searXNG + real LLM), credential scan clean — committed + pushed on
+      `online-search` (user: "commit and push", 2026-12-29)

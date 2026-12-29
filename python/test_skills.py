@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 import clock
 import skills
 import timers
+import websearch
 from skills import Skill, SkillResult, validate_args
 
 FAILURES: list[str] = []
@@ -89,6 +90,35 @@ def test_parse() -> None:
         "<function=timer_list=...>\n</function>\n<function=timer_list=...>\n"
     )
     check("leaked native tool-call block", r is not None and r[0] == "timer_list", repr(r))
+
+    r = skills.parse_skill_call(
+        '{{function_call=web_search({"query": "meteo", "category": "news"})}}'
+    )
+    check("{{function_call=...}} leak",
+          r is not None and r[0] == "web_search"
+          and r[1] == {"query": "meteo", "category": "news"}, repr(r))
+
+    r = skills.parse_skill_call(
+        '{{function_call=timer_set({"minutes": 10})}}\n'
+        '{{function_results=[{"title": "fake hallucinated result"}]}}'
+    )
+    check("{{function_call=...}} + hallucinated results ignored",
+          r is not None and r[0] == "timer_set" and r[1] == {"minutes": 10},
+          repr(r))
+
+    r = skills.parse_skill_call("{{function=timer_list()}}")
+    check("{{function=name()}} bare form",
+          r is not None and r[0] == "timer_list" and r[1] == {}, repr(r))
+
+    r = skills.parse_skill_call(
+        '{{web_search: {"query": "meteo Italia", "max_results": 5}}}'
+    )
+    check("{{name: {...}} colon leak",
+          r is not None and r[0] == "web_search"
+          and r[1] == {"query": "meteo Italia", "max_results": 5}, repr(r))
+
+    check("{{agent_response: {...}}} artefact ignored",
+          skills.parse_skill_call('{{agent_response: {"text": "ciao"}}}') is None)
 
     r = skills.parse_skill_call(
         '<function=timer_set>{"minutes": 10, "label": "pasta"}</function>'
@@ -268,7 +298,7 @@ def test_prompt() -> None:
     section = skills.render_prompt()
     check("prompt mentions SKILL protocol", "SKILL:" in section)
     for name in ("timer_set", "alarm_set", "timer_list", "timer_cancel",
-                 "current_time"):
+                 "current_time", "web_search"):
         check(f"prompt lists {name}", f"- {name}" in section)
     check("prompt has rules", "Never invent skill names" in section)
 
@@ -596,10 +626,180 @@ def test_ring_stop() -> None:
           not main._is_thumbs_up(hand({0: (0.5, 0.7), 9: (0.5, 0.7)})))
 
 
+# --------------------------------------------------------------------------
+# Web search skill (searXNG) + follow-up summarisation wiring
+# --------------------------------------------------------------------------
+
+def test_websearch() -> None:
+    """web_search handler + digest formatting — offline (fetch patched)."""
+    import requests
+
+    # --- _clean / format_digest (pure) ---------------------------------------
+    check("clean collapses whitespace", websearch._clean("  a   b  ", 100) == "a b")
+    check("clean truncates word-safe", websearch._clean("un due tre quattro", 8) == "un due…")
+
+    results = [
+        {"title": "Meteo Italia",
+         "content": "Perturbazione in arrivo " + "x" * 500,
+         "url": "https://example.com/a", "publishedDate": "2026-12-29T08:00:00"},
+        {"title": "", "content": "   ", "url": ""},
+        "not a dict",
+    ]
+    digest = websearch.format_digest("meteo", results, max_results=5)
+    check("digest header", digest.startswith("Web search results for: meteo"))
+    check("digest numbered + url + date",
+          "1. Meteo Italia — Perturbazione in arrivo" in digest
+          and "[https://example.com/a]" in digest
+          and "(2026-12-29T08:00:00)" in digest)
+    check("digest truncates snippet", "…" in digest.splitlines()[2])
+    check("digest skips non-dict junk", "not a dict" not in digest)
+    check("digest keeps title-less entry", "2. (senza titolo)" in digest)
+    check("empty results -> ''", websearch.format_digest("x", [], 5) == "")
+    check("all-junk -> ''", websearch.format_digest("x", ["junk"], 5) == "")
+
+    # --- handler: happy path + arg handling (fetch patched) -------------------
+    captured: dict = {}
+
+    def fake_fetch(query, category="general", time_range=None, **kw):
+        captured.clear()
+        captured.update(q=query, category=category, time_range=time_range)
+        return results
+
+    long_results = [{"title": f"T{i}", "content": f"c{i}", "url": f"u{i}"}
+                    for i in range(12)]
+
+    orig_fetch = websearch.fetch_results
+    try:
+        websearch.fetch_results = fake_fetch
+        r = skills.execute("web_search", {"query": "meteo"})
+        check("happy: ok + followup", r.ok and r.followup, repr(r.text[:60]))
+        check("happy: digest is the text",
+              r.text.startswith("Web search results for: meteo"))
+        check("happy: data carries results", len(r.data.get("results", [])) == 3)
+        check("happy: default category", captured.get("category") == "general")
+        check("happy: no time_range by default", captured.get("time_range") is None)
+
+        skills.execute("web_search", {"query": "notizie", "category": "news",
+                                      "time_range": "day", "max_results": "3"})
+        check("args pass through", captured.get("category") == "news"
+              and captured.get("time_range") == "day")
+
+        skills.execute("web_search", {"query": "x", "category": "bogus",
+                                      "time_range": "decade"})
+        check("invalid category -> general", captured.get("category") == "general")
+        check("invalid time_range -> None", captured.get("time_range") is None)
+
+        skills.execute("web_search", {"query": "x", "time_range": "today"})
+        check("alias today -> day", captured.get("time_range") == "day")
+        skills.execute("web_search", {"query": "x", "time_range": "last_week"})
+        check("alias last_week -> week", captured.get("time_range") == "week")
+
+        websearch.fetch_results = lambda *a, **k: long_results
+        r = skills.execute("web_search", {"query": "x", "max_results": 99})
+        check("max_results capped at 10", len(r.data.get("results", [])) == 10)
+        r = skills.execute("web_search", {"query": "x", "max_results": -5})
+        check("max_results floored at 1", len(r.data.get("results", [])) == 1)
+
+        # --- failure paths -> honest spoken texts ------------------------------
+        def boom_conn(*a, **k):
+            raise requests.exceptions.ConnectionError("refused")
+
+        def boom_shape(*a, **k):
+            raise ValueError("no results list")
+
+        websearch.fetch_results = boom_conn
+        r = skills.execute("web_search", {"query": "x"})
+        check("transport error -> honest text",
+              not r.ok and "non risponde" in r.text and not r.followup)
+        websearch.fetch_results = boom_shape
+        r = skills.execute("web_search", {"query": "x"})
+        check("bad shape -> honest text", not r.ok and "non valida" in r.text)
+        websearch.fetch_results = lambda *a, **k: []
+        r = skills.execute("web_search", {"query": "x"})
+        check("empty results -> nessun risultato",
+              not r.ok and "Nessun risultato" in r.text)
+        r = skills.execute("web_search", {})
+        check("missing query -> validate error",
+              not r.ok and "query" in r.text)
+        r = websearch._web_search({})  # direct call: handler's own guard
+        check("handler guard: nessuna query",
+              not r.ok and "Nessuna query" in r.text)
+    finally:
+        websearch.fetch_results = orig_fetch
+
+
+def test_search_followup() -> None:
+    """_dispatch_skill_call: follow-up summarisation + fallbacks (offline)."""
+    import main
+
+    skills.register(Skill(
+        name="test_followup_skill",
+        description="test",
+        args={"query": {"type": "str", "required": True}},
+        handler=lambda a: SkillResult(text="1. Foo — bar [http://x]",
+                                      followup=True),
+    ))
+    skills.register(Skill(
+        name="test_plain_skill",
+        description="test",
+        args={},
+        handler=lambda a: SkillResult(text="Fatto."),
+    ))
+
+    reply_fu = ('Subito. SKILL: {"name": "test_followup_skill", '
+                '"args": {"query": "meteo"}}')
+    prompts: list = []
+    hist = [{"role": "user", "content": "che meteo fa?"}]
+    orig_ask = main.ask_llm
+    try:
+        main.ask_llm = lambda p, history=None: (
+            prompts.append((p, history)), "Ecco il riassunto.")[1]
+        said = main._dispatch_skill_call(reply_fu, "che meteo fa?", hist)
+        check("followup: summary spoken", said == "Ecco il riassunto.",
+              repr(said))
+        check("followup: prompt carries question + material",
+              prompts and "che meteo fa?" in prompts[0][0]
+              and "1. Foo — bar" in prompts[0][0])
+        check("followup: history forwarded", prompts[0][1] is hist)
+
+        def boom(p, history=None):
+            raise RuntimeError("llm down")
+
+        main.ask_llm = boom
+        said = main._dispatch_skill_call(reply_fu, "che meteo fa?", hist)
+        check("followup: llm failure -> fallback",
+              said == main.SEARCH_SUMMARY_FALLBACK)
+
+        main.ask_llm = lambda p, history=None: (
+            'SKILL: {"name": "timer_set", "args": {}}')
+        said = main._dispatch_skill_call(reply_fu, "q", [])
+        check("followup: skill-only summary -> fallback",
+              said == main.SEARCH_SUMMARY_FALLBACK)
+
+        main.ask_llm = lambda p, history=None: (
+            'Ecco. SKILL: {"name": "timer_set", "args": {}}')
+        said = main._dispatch_skill_call(reply_fu, "q", [])
+        check("followup: smuggled skill stripped", said == "Ecco.", repr(said))
+    finally:
+        main.ask_llm = orig_ask
+
+    calls: list = []
+    main.ask_llm = lambda p, history=None: calls.append(p) or "x"
+    try:
+        said = main._dispatch_skill_call(
+            'SKILL: {"name": "test_plain_skill", "args": {}}', "q", [])
+        check("plain skill: text spoken as-is", said == "Fatto.")
+        check("plain skill: no extra LLM call", not calls)
+        said = main._dispatch_skill_call("Solo chiacchiera.", "q", [])
+        check("no skill: reply returned", said == "Solo chiacchiera.")
+    finally:
+        main.ask_llm = orig_ask
+
+
 def main() -> int:
     for fn in (test_parse, test_validate, test_execute, test_manager,
                test_prompt, test_clock, test_absolute, test_ring_routing,
-               test_ring_stop):
+               test_ring_stop, test_websearch, test_search_followup):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print(f"\n{'ALL PASS' if not FAILURES else f'{len(FAILURES)} FAILURE(S): {FAILURES}'}")

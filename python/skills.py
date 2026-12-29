@@ -39,7 +39,10 @@ Execution protocol (assistant -> model/user)
 failure (unknown skill, bad args, exception) into an honest ``SkillResult``
 that gets spoken to the user — the assistant never pretends an action ran.
 The result text is also what goes into conversation history, so follow-ups
-("e quel timer?") keep working.
+("e quel timer?") keep working.  A skill whose result is *material* rather
+than a spoken answer (web search hits) sets ``SkillResult.followup=True``:
+the assistant then asks the model for a one-shot summary of ``text`` and
+speaks that summary instead.
 
 Design notes
 ------------
@@ -68,11 +71,18 @@ from typing import Any, Callable
 
 @dataclass
 class SkillResult:
-    """Outcome of one skill invocation; ``text`` is what the user hears."""
+    """Outcome of one skill invocation; ``text`` is what the user hears.
+
+    ``followup=True`` marks ``text`` as *material* (e.g. search results)
+    instead of a spoken answer: the assistant feeds it back to the model
+    for a one-shot summarisation and speaks that summary, so raw result
+    lists never reach TTS.  The summary is what goes into history.
+    """
 
     text: str
     ok: bool = True
     data: dict = field(default_factory=dict)
+    followup: bool = False
 
 
 @dataclass
@@ -179,6 +189,20 @@ _OBJECT_RE = re.compile(r"\{(?:[^{}]|\{[^{}]*\})*\}")
 _TOOL_CALL_RE = re.compile(
     r"<function\s*=\s*(\w+)\s*>?(.*?)</function>", re.DOTALL
 )
+# Qwen3-family native tool-call leak in double braces:
+# {{function_call=name({"k": "v"})}} — observed live from the deployed
+# Qwen4-35B template when it ignores the SKILL: protocol.  The JSON body
+# (if any) is the argument map, exactly like the bare-name form.
+_FUNC_CALL_RE = re.compile(
+    r"\{\{\s*(?:function_call|function)\s*=\s*(\w+)\s*\((.*?)\)\s*\}\}",
+    re.DOTALL,
+)
+# Same family, colon form: {{name: {"k": "v"}}} (also observed live).
+# Only accepted for registered skill names, so template artefacts like
+# {{agent_response: ...}} stay ignored.
+_NAMED_BRACE_RE = re.compile(
+    r"\{\{\s*(\w+)\s*:\s*(\{.*\})\s*\}\}", re.DOTALL
+)
 _PARAM_RE = re.compile(r"<parameter\s*=\s*(\w+)\s*>(.*?)</parameter>", re.DOTALL)
 
 
@@ -209,6 +233,9 @@ def parse_skill_call(text: str) -> tuple[str, dict, str] | None:
       2. ``SKILL: x`` or ``SKILL: x {...}`` (bare name, optional JSON args)
       3. a fenced ```json block whose object has ``name``/``skill`` (+``args``)
       4. a bare ``{"skill": "x", ...}`` object anywhere in the text
+      5. a leaked ``{{function_call=name({...})}}`` / ``{{name: {...}}}``
+         native tool-call block (Qwen3/4-family template; the JSON body is
+         the argument map — the colon form only for registered skill names)
 
     ``rest`` is the reply with the invocation removed.  Only the first
     invocation found is returned (one skill per turn).
@@ -222,6 +249,11 @@ def parse_skill_call(text: str) -> tuple[str, dict, str] | None:
         candidates.append((m.group(1), None, m.span()))
     for m in _TOOL_CALL_RE.finditer(text):
         candidates.append((m.group(2) or "", m.group(1), m.span()))
+    for m in _FUNC_CALL_RE.finditer(text):
+        candidates.append((m.group(2) or "", m.group(1), m.span()))
+    for m in _NAMED_BRACE_RE.finditer(text):
+        if get(m.group(1)):  # registered names only (template artefacts out)
+            candidates.append((m.group(2), m.group(1), m.span()))
     for m in _OBJECT_RE.finditer(text):
         candidates.append((m.group(0), None, m.span()))
 

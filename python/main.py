@@ -373,18 +373,21 @@ TTS_TARGET = os.environ.get("TTS_TARGET", "pc").strip().lower()  # pc|camera|bot
 # SKILL: {...} line in its reply (protocol + parser in python/skills.py).
 # python/timers.py registers timer_set/list/cancel; python/clock.py
 # registers current_time and provides the day-granularity date line used by
-# build_system_prompt().
+# build_system_prompt(); python/websearch.py registers web_search (local
+# searXNG) and marks its result for follow-up summarisation.
 # TIMERS_ENABLED=0 turns the whole skill system off (model sees no skills and
 # keeps the old "I can't do that" honesty; the date line is omitted too).
 TIMERS_ENABLED = os.environ.get("TIMERS_ENABLED", "1").strip().lower() in (
     "1", "true", "yes", "on",
 )
 if TIMERS_ENABLED:
-    import clock   # noqa: F401 — import side effect registers current_time
-    import timers  # noqa: F401 — import side effect registers timer_set/list/cancel
+    import clock        # noqa: F401 — import side effect registers current_time
+    import timers       # noqa: F401 — import side effect registers timer_set/list/cancel
+    import websearch    # noqa: F401 — import side effect registers web_search
 else:
     clock = None
     timers = None
+    websearch = None
 
 ASSISTANT_SYSTEM_PROMPT = (
     "You are a concise voice assistant embedded in a smart camera. "
@@ -715,6 +718,69 @@ def ask_llm(text: str, history: list | None = None) -> str:
         print(f"[warn] LLM reply empty (finish_reason={choice.get('finish_reason')}, "
               f"thinking_chars={len(thinking)}) — consider raising LLM_MAX_TOKENS")
     return reply
+
+
+# Spoken when a follow-up skill produced material but the summarisation
+# call fails — honest over silence, and the user can just ask again.
+SEARCH_SUMMARY_FALLBACK = (
+    "Ho trovato dei risultati ma non riesco a sintetizzarli. Riprova?"
+)
+
+
+def _summarize_result(question: str, material: str,
+                      history: list | None = None) -> str:
+    """One-shot follow-up call: turn skill *material* (search results) into
+    a short spoken answer.  Returns "" on any failure so the caller can
+    fall back to an honest message; never parses skills from the summary
+    (no recursion — the summary is final spoken text)."""
+    prompt = (
+        "The user asked: " + question + "\n\n"
+        "You searched the web and got these results:\n" + material + "\n\n"
+        "Summarise the results for the user in Italian, conversationally: "
+        "2-4 sentences, more only if the user asked for details. Name the "
+        "source when it adds credibility. Do NOT read out URLs. If the "
+        "results do not answer the question, say so honestly."
+    )
+    try:
+        summary = ask_llm(prompt, history)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] follow-up summarisation failed: {exc}")
+        return ""
+    summary = " ".join((summary or "").split())
+    if not summary:
+        return ""
+    call = skills.parse_skill_call(summary)
+    if call:  # summary smuggled in another invocation — keep only its rest
+        # A mid-line "SKILL:" falls back to the bare-object parser form, so
+        # the marker itself can survive in the rest — drop a trailing one.
+        rest = " ".join((call[2] or "").split())
+        summary = re.sub(r"\b(?:SKILL|TOOL)\s*:\s*$", "", rest).strip()
+    return summary
+
+
+def _dispatch_skill_call(reply: str, user_text: str,
+                         history_messages: list | None) -> str:
+    """Run the single SKILL invocation in ``reply`` (if any) and return the
+    text to speak.  For ``followup`` skills (e.g. web search) the spoken
+    text is a one-shot LLM summary of the result material, not the raw
+    material itself — the summary is what the worker stores in history."""
+    call = skills.parse_skill_call(reply) if reply else None
+    if not call:
+        if reply:
+            print(f"🤖 {reply}")
+        return reply
+    name, args, _rest = call
+    print(f"🤖 {reply}")  # raw model output — the SKILL line stays visible
+    result = skills.execute(name, args)
+    print(f"🛠️ skill {name} -> {'ok' if result.ok else 'FAILED'}: {result.text}")
+    if not (result.ok and result.followup and result.text.strip()):
+        return result.text
+    summary = _summarize_result(user_text, result.text, history_messages)
+    if summary:
+        print(f"📝 search summary: {summary}")
+        return summary
+    print("[warn] summarisation unavailable — speaking fallback")
+    return SEARCH_SUMMARY_FALLBACK
 
 
 def _strip_markdown(text: str) -> str:
@@ -1061,17 +1127,9 @@ def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -
             print(f"[error] LLM request failed: {exc}")
             continue
         # Skill dispatch: if the reply contains a SKILL invocation, run it and
-        # speak the skill's result instead of the raw reply text.
-        said = reply
-        call = skills.parse_skill_call(reply) if reply else None
-        if call:
-            name, args, _rest = call
-            print(f"🤖 {reply}")  # raw model output — the SKILL line stays visible
-            result = skills.execute(name, args)
-            print(f"🛠️ skill {name} -> {'ok' if result.ok else 'FAILED'}: {result.text}")
-            said = result.text
-        elif said:
-            print(f"🤖 {said}")
+        # speak the skill's result instead of the raw reply text (follow-up
+        # skills like web search get a one-shot LLM summary of the material).
+        said = _dispatch_skill_call(reply, text, history.messages(turns))
         print(f"   (turnaround {time.monotonic() - t0:.1f}s)")
         if not LLM_DRY_RUN and turns > 0 and said:
             history.add(text, said)
