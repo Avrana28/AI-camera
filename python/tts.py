@@ -211,20 +211,68 @@ class PiperTTS:
         return np.concatenate(parts), sr
 
     # -------------------------------------------------------- PC playback
-    def play_pc(self, pcm: np.ndarray, sr: int) -> None:
-        """Play int16 PCM on the local speakers (blocking until finished)."""
-        if pcm is None or pcm.size == 0:
-            return
+    # Piper voices run at ~22 kHz, but many sound cards — and the ALSA path
+    # PortAudio falls back to on Linux — refuse unusual sample rates. Ask the
+    # default output device what it actually wants and resample to match.
+    _PLAYBACK_RATES = (48000, 44100, 32000, 24000, 22050, 16000)
+
+    @staticmethod
+    def _resample_linear(pcm: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+        """Linear-interpolation resampler; fine for speech, zero dependencies."""
+        if src_sr == dst_sr or pcm.size == 0:
+            return pcm
+        n_out = max(1, int(round(pcm.size * dst_sr / src_sr)))
+        x_new = np.linspace(0.0, pcm.size - 1, n_out)
+        out = np.interp(x_new, np.arange(pcm.size, dtype=np.float64),
+                        pcm.astype(np.float64))
+        return np.clip(out, -32768, 32767).astype(np.int16)
+
+    def _playback_rates(self, native_sr: int) -> list[int]:
+        """Sample rates to try, preferred first: the default output device's
+        native rate, then the voice's own rate, then common card rates."""
+        rates: list[int] = []
         try:
             import sounddevice as sd
-            sd.play(pcm, sr, blocking=False)
-            sd.wait()
-            return
-        except Exception as exc:  # noqa: BLE001
-            print(f"[warn] sounddevice playback failed ({exc}); trying fallback")
-        self._play_fallback(pcm, sr)
 
-    def _play_fallback(self, pcm: np.ndarray, sr: int) -> None:
+            dev = sd.query_devices(kind="output")
+            dev_sr = int(float(dev.get("default_samplerate") or 0))
+            if dev_sr > 0:
+                rates.append(dev_sr)
+        except Exception:  # noqa: BLE001  # no audio subsystem -> use defaults
+            pass
+        for rate in (native_sr, *self._PLAYBACK_RATES):
+            if rate not in rates:
+                rates.append(rate)
+        return rates
+
+    def play_pc(self, pcm: np.ndarray, sr: int) -> None:
+        """Play int16 PCM on the local speakers (blocking until finished).
+
+        Order matters. Desktop players (``pw-play``/``paplay``) go through
+        PipeWire/Pulse, which honours the user's *actual* default sink —
+        including Bluetooth headphones. PortAudio's ALSA backend, by contrast,
+        may open the raw hardware default device and silently play into the
+        void when that is not where the headphones live. So try the desktop
+        players first, fall back to sounddevice only when they are absent or
+        fail, and keep ffplay as a last resort.
+        """
+        if pcm is None or pcm.size == 0:
+            return
+        # 1) PipeWire/Pulse desktop players — respect the default sink (BT).
+        if self._play_via_players(pcm, sr, ("pw-play", "paplay")):
+            return
+        # 2) No desktop player (or all failed): PortAudio with rate negotiation.
+        if self._play_via_sounddevice(pcm, sr):
+            return
+        # 3) Last resort.
+        self._play_via_players(pcm, sr, ("ffplay",))
+
+    def _play_via_players(self, pcm: np.ndarray, sr: int,
+                          players: tuple[str, ...]) -> bool:
+        """Write PCM to a temp WAV and play it with the first working player.
+
+        Returns True if one of *players* played the audio successfully.
+        """
         fd, path = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
         try:
@@ -233,28 +281,58 @@ class PiperTTS:
                 w.setsampwidth(2)
                 w.setframerate(sr)
                 w.writeframes(pcm.tobytes())
-            players = []
-            if shutil.which("paplay"):
-                players.append(["paplay", path])
-            if shutil.which("pw-play"):
-                players.append(["pw-play", path])
-            if shutil.which("ffplay"):
-                players.append(["ffplay", "-nodisp", "-autoexit",
-                                "-loglevel", "error", path])
-            for cmd in players:
+            cmds: list[list[str]] = []
+            for name in players:
+                exe = shutil.which(name)
+                if not exe:
+                    continue
+                if name == "ffplay":
+                    cmds.append([exe, "-nodisp", "-autoexit",
+                                 "-loglevel", "error", path])
+                else:
+                    cmds.append([exe, path])
+            if not cmds:
+                return False
+            for cmd in cmds:
                 try:
-                    subprocess.run(cmd, check=False,
-                                   stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
-                    return
+                    result = subprocess.run(cmd, check=False,
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
                 except Exception:  # noqa: BLE001
                     continue
-            print("[warn] no audio player available for TTS fallback")
+                if result.returncode == 0:
+                    return True
+                print(f"[warn] {cmd[0]} exited with {result.returncode}; "
+                      "trying next player")
+            return False
         finally:
             try:
                 os.unlink(path)
             except OSError:
                 pass
+
+    def _play_via_sounddevice(self, pcm: np.ndarray, sr: int) -> bool:
+        """Play via PortAudio/sounddevice, negotiating the sample rate.
+
+        Returns True on success. Only used when no desktop player is available.
+        """
+        try:
+            import sounddevice as sd
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] sounddevice unavailable ({exc})")
+            return False
+        last_exc: Exception | None = None
+        for rate in self._playback_rates(sr):
+            try:
+                data = pcm if rate == sr else self._resample_linear(pcm, sr, rate)
+                sd.play(data, rate, blocking=False)
+                sd.wait()
+                return True
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                continue
+        print(f"[warn] sounddevice playback failed ({last_exc})")
+        return False
 
     def play_camera(self, pcm: np.ndarray, sr: int) -> bool:
         """Play PCM through the camera speaker via pytapo Talk.

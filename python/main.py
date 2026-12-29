@@ -26,6 +26,7 @@ TTS_ENABLED, TTS_TARGET, TTS_VOICE, CAMERA_IP, CAMERA_USER, CAMERA_PASS,
 import ctypes
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -271,23 +272,54 @@ def load_hands():
 
 SAMPLE_RATE = 16000
 
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")  # tiny/base/small/medium
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "medium")  # tiny/base/small/medium
+# "auto" / "detect" / "none" -> whisper language auto-detection;
+# anything else forces that language (e.g. "it", "en"). Default "it": the
+# assistant is tuned for Italian and auto-detect is unreliable on short phrases.
+WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "it").strip().lower()
+if WHISPER_LANGUAGE in ("auto", "detect", "none"):
+    WHISPER_LANGUAGE = ""
+WHISPER_BEAM = int(os.environ.get("WHISPER_BEAM", "5"))
+# silero VAD filter inside faster-whisper: strips silence, prevents
+# hallucinated subtitles on silent/noise-only clips ("0" to disable)
+WHISPER_VAD_FILTER = os.environ.get("WHISPER_VAD_FILTER", "1").strip().lower() in ("1", "true", "yes", "on")
+WHISPER_INITIAL_PROMPT = "Ciao! Come posso aiutarti oggi?"  # bias decoding toward Italian
 WHISPER_DOWNLOAD_ROOT = os.path.join(_HERE, "models")
 
-PREROLL_S = 2.0           # audio kept *before* the wake word fires
+PREROLL_S = float(os.environ.get("PREROLL_S", "2.0"))  # audio kept *before* the wake word fires
 VAD_THRESHOLD = float(os.environ.get("VAD_THRESHOLD", "0.5"))  # silero speech probability
-SILENCE_END_S = 5.0       # stop capturing after this much trailing silence
-MAX_CLIP_S = 20.0         # hard cap on capture length
-MIN_CLIP_S = 0.8          # discard captures shorter than this
-NO_SPEECH_ABORT_S = 8.0   # abort capture if nothing is said after wake word
-FIXED_CAPTURE_S = 6.0     # fallback capture length when VAD is unavailable
+SILENCE_END_S = float(os.environ.get("SILENCE_END_S", "5.0"))  # stop capturing after this much trailing silence
+MAX_CLIP_S = float(os.environ.get("MAX_CLIP_S", "30.0"))  # hard cap on capture length
+MIN_CLIP_S = float(os.environ.get("MIN_CLIP_S", "0.8"))  # discard captures shorter than this
+NO_SPEECH_ABORT_S = float(os.environ.get("NO_SPEECH_ABORT_S", "8.0"))  # abort capture if nothing is said after wake word
+FIXED_CAPTURE_S = float(os.environ.get("FIXED_CAPTURE_S", "6.0"))  # fallback capture length when VAD is unavailable
 
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:8080/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "")        # empty -> auto-detect via GET /models
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")    # sent as bearer token if set
-LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "512"))
+# Cap on reply length, not a target — the model stops at its natural end, so
+# short replies are unaffected; the ceiling only matters for long answers.
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1024"))
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "300"))  # model load can be slow
 LLM_DRY_RUN = os.environ.get("LLM_DRY_RUN", "").lower() in ("1", "true", "yes")
+# Short-term conversational memory: keep the last N exchanges (2 messages each)
+# so follow-ups ("e domattina?") have context. 0 = stateless (old behavior).
+LLM_HISTORY_TURNS = int(os.environ.get("LLM_HISTORY_TURNS", "3"))
+# Drop the memory after this much idle time so stale exchanges don't leak
+# into a later, unrelated conversation.
+LLM_HISTORY_TTL_S = float(os.environ.get("LLM_HISTORY_TTL_S", "600"))
+
+# Reasoning models (Qwen3/Qwen4 hybrids, etc.) emit a hidden "thinking"
+# channel before the visible reply. Policy — env var here, overridable at
+# runtime via assistant_config.json (see _runtime_config):
+#   off  (default) — never think: fastest replies for short voice commands
+#   on             — always think: best for open/complex questions
+#   auto           — decide per utterance: complex requests get thinking,
+#                    quick commands answer immediately (_thinking_policy)
+# Servers whose template ignores chat_template_kwargs are unaffected.
+LLM_ENABLE_THINKING = os.environ.get("LLM_ENABLE_THINKING", "off").strip().lower()
+if LLM_ENABLE_THINKING in ("1", "true", "yes"):
+    LLM_ENABLE_THINKING = "on"
 
 TTS_ENABLED = os.environ.get("TTS_ENABLED", "1").lower() in ("1", "true", "yes")
 TTS_TARGET = os.environ.get("TTS_TARGET", "pc").strip().lower()  # pc|camera|both
@@ -295,7 +327,11 @@ TTS_TARGET = os.environ.get("TTS_TARGET", "pc").strip().lower()  # pc|camera|bot
 ASSISTANT_SYSTEM_PROMPT = (
     "You are a concise voice assistant embedded in a smart camera. "
     "The following user utterance was transcribed from live speech. "
-    "Answer briefly and conversationally; your reply may be read aloud."
+    "Answer briefly and conversationally; your reply may be read aloud. "
+    "You can chat, answer questions, and give information, but you cannot "
+    "control smart-home devices, set real timers, or perform other actions. "
+    "Never claim to have done something you cannot actually do; if the user "
+    "asks for an action you cannot perform, say so briefly and politely."
 )
 
 
@@ -362,9 +398,19 @@ class WhisperSTT:
     CPU int8 inference on int16 mono PCM.
     """
 
-    def __init__(self, model_size: str, download_root: str) -> None:
+    def __init__(
+        self,
+        model_size: str,
+        download_root: str,
+        language: str = "",
+        beam: int = 1,
+        initial_prompt: str | None = None,
+    ) -> None:
         self._size = model_size
         self._root = download_root
+        self._language = language  # "" -> auto-detect
+        self._beam = beam
+        self._initial_prompt = initial_prompt
         self._model = None
         self._error: str | None = None
         self._ready = threading.Event()
@@ -394,7 +440,12 @@ class WhisperSTT:
             raise RuntimeError(self._error or "whisper model not loaded")
         audio = pcm_i16.astype(np.float32) / 32768.0
         segments, info = self._model.transcribe(
-            audio, beam_size=1, condition_on_previous_text=False
+            audio,
+            language=self._language or None,
+            beam_size=self._beam,
+            condition_on_previous_text=False,
+            initial_prompt=self._initial_prompt,
+            vad_filter=WHISPER_VAD_FILTER,
         )
         text = " ".join(seg.text for seg in segments)
         return text, getattr(info, "language", None)
@@ -406,7 +457,13 @@ _detected_llm_model = ""
 
 
 def _detect_llm_model(base: str) -> str:
-    """Ask the server which model it serves (GET {base}/models)."""
+    """Ask the server which model to use (GET {base}/models).
+
+    Prefers a model the server reports as already ``loaded`` (status.value,
+    an extension used by some model managers) over blindly taking the first
+    entry: on VRAM/RAM-constrained machines, requesting an unloaded model
+    can trigger a load that collides with the model already resident.
+    """
     global _detected_llm_model
     import requests
 
@@ -415,35 +472,151 @@ def _detect_llm_model(base: str) -> str:
     data = r.json().get("data") or []
     if not data:
         raise RuntimeError(f"no models reported by {base}/models")
-    model = data[0].get("id") or data[0].get("name") or ""
+
+    def _id(entry: dict) -> str:
+        return entry.get("id") or entry.get("name") or ""
+
+    def _is_loaded(entry: dict) -> bool:
+        status = entry.get("status")
+        return isinstance(status, dict) and status.get("value") == "loaded"
+
+    loaded = [e for e in data if _is_loaded(e)]
+    entry = loaded[0] if loaded else data[0]
+    model = _id(entry)
     if not model:
         raise RuntimeError("model list contains no usable id")
+    note = "" if loaded else "  (none loaded; server will load it on first request)"
+    print(f"[llm] using model: {model}{note}")
     _detected_llm_model = model
     return model
 
 
-def build_llm_request(text: str) -> tuple:
+# --- Hot-swappable runtime config --------------------------------------------
+# assistant_config.json (next to main.py) overrides the env-var defaults and
+# is re-read whenever the file changes, so settings can be flipped between
+# utterances without restarting the assistant. Known keys:
+#   {"llm_enable_thinking": "off"|"on"|"auto", "llm_max_tokens": 1024}
+# Git-ignored; edit it while the assistant runs to A/B configurations.
+CONFIG_PATH = os.path.join(_HERE, "assistant_config.json")
+_config_cache: dict = {}
+_config_mtime: float | None = None
+
+
+def _runtime_config() -> dict:
+    """Config-file overrides, reloaded automatically when the file changes."""
+    global _config_cache, _config_mtime
+    try:
+        mtime = os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        if _config_cache:
+            print("[config] assistant_config.json removed — using env defaults")
+            _config_cache, _config_mtime = {}, None
+        return _config_cache
+    if mtime == _config_mtime:
+        return _config_cache
+    import json
+
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top level must be a JSON object")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] ignoring {os.path.basename(CONFIG_PATH)}: {exc}")
+        _config_mtime = mtime  # don't re-warn on every request
+        return _config_cache
+    _config_cache, _config_mtime = data, mtime
+    print(f"[config] assistant_config.json changed: {data}")
+    return _config_cache
+
+
+def _cfg_int(cfg: dict, key: str, default: int) -> int:
+    try:
+        return int(cfg.get(key, default))
+    except (TypeError, ValueError):
+        print(f"[warn] {key} is not an integer; using {default}")
+        return default
+
+
+def _cfg_float(cfg: dict, key: str, default: float) -> float:
+    try:
+        return float(cfg.get(key, default))
+    except (TypeError, ValueError):
+        print(f"[warn] {key} is not a number; using {default}")
+        return default
+
+
+def _cfg_bool(cfg: dict, key: str, default: bool) -> bool:
+    val = cfg.get(key, default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+# Under llm_enable_thinking=auto, utterances matching this look like requests
+# for explanation/analysis and get the thinking channel; short commands
+# ("che ore sono", "imposta un timer di 5 minuti") answer immediately.
+_COMPLEX_REQUEST_RE = re.compile(
+    r"\b(spiegami|spiega|spiegare|raccontami|racconta|raccontare|approfondisci|"
+    r"approfondire|approfondimento|analizza|analizzare|confronta|confrontare|"
+    r"dettaglia|dettagliare|perch(?:é|e)|come funziona|cosa sono|cosa significa|"
+    r"cosa vuol dire|dimmi di|parlami di|ricerca|ricercare|cerca su|explain|"
+    r"why|how does|tell me about|research|compare|analyze)\b",
+    re.IGNORECASE,
+)
+AUTO_THINK_MIN_WORDS = 12  # utterances at least this long also get thinking
+
+
+def _thinking_policy(text: str) -> tuple:
+    """Return (enable_thinking, reason) for one utterance."""
+    cfg = _runtime_config()
+    mode = str(cfg.get("llm_enable_thinking", LLM_ENABLE_THINKING)).strip().lower()
+    if mode in ("on", "1", "true", "yes"):
+        return True, "always"
+    if mode == "auto":
+        if _COMPLEX_REQUEST_RE.search(text):
+            return True, "auto: complex request"
+        n_words = len(text.split())
+        if n_words >= AUTO_THINK_MIN_WORDS:
+            return True, f"auto: long utterance ({n_words} words)"
+        return False, "auto: quick command"
+    if mode not in ("off", "0", "false", "no", ""):
+        print(f"[warn] unknown llm_enable_thinking {mode!r}; using off")
+    return False, "always off"
+
+
+def build_llm_request(text: str, history: list | None = None) -> tuple:
     """Return (url, headers, payload) for an OpenAI-compatible chat request."""
+    cfg = _runtime_config()
     base = LLM_BASE_URL.rstrip("/")
     model = LLM_MODEL or _detected_llm_model or _detect_llm_model(base)
+    messages = [{"role": "system", "content": ASSISTANT_SYSTEM_PROMPT}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": text})
+    max_tokens = _cfg_int(cfg, "llm_max_tokens", LLM_MAX_TOKENS)
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": ASSISTANT_SYSTEM_PROMPT},
-            {"role": "user", "content": text},
-        ],
+        "messages": messages,
         "stream": False,
-        "max_tokens": LLM_MAX_TOKENS,
+        "max_tokens": max_tokens,
     }
+    # Qwen-style jinja templates honour this switch; other servers ignore
+    # unknown chat_template_kwargs.
+    thinking, why = _thinking_policy(text)
+    payload["chat_template_kwargs"] = {"enable_thinking": thinking}
+    print(f"[llm] thinking: {'on' if thinking else 'off'} ({why}), max_tokens={max_tokens}")
     headers = {"Content-Type": "application/json"}
     if LLM_API_KEY:
         headers["Authorization"] = f"Bearer {LLM_API_KEY}"
     return f"{base}/chat/completions", headers, payload
 
 
-def ask_llm(text: str) -> str:
-    """Send the transcript to the local model; return its reply."""
-    url, headers, payload = build_llm_request(text)
+def ask_llm(text: str, history: list | None = None) -> str:
+    """Send the transcript (plus recent history) to the local model; return reply."""
+    url, headers, payload = build_llm_request(text, history)
     if LLM_DRY_RUN:
         import json
 
@@ -455,37 +628,129 @@ def ask_llm(text: str) -> str:
 
     r = requests.post(url, json=payload, headers=headers, timeout=(10, LLM_TIMEOUT_S))
     r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"].strip()
+    data = r.json()
+    choice = data["choices"][0]
+    msg = choice["message"]
+    reply = (msg.get("content") or "").strip()
+    if not reply:
+        thinking = msg.get("reasoning_content") or ""
+        print(f"[warn] LLM reply empty (finish_reason={choice.get('finish_reason')}, "
+              f"thinking_chars={len(thinking)}) — consider raising LLM_MAX_TOKENS")
+    return reply
+
+
+def _strip_markdown(text: str) -> str:
+    """Remove markdown markup so TTS doesn't read out symbols like asterisks.
+
+    Applied to the spoken text only; the printed reply keeps its formatting.
+    """
+    text = re.sub(r"```[^\n]*\n?", "", text)              # code-fence markers
+    text = re.sub(r"`([^`\n]*)`", r"\1", text)            # inline code
+    text = re.sub(r"\*\*\*(.+?)\*\*\*", r"\1", text, flags=re.DOTALL)  # bold+italic
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text, flags=re.DOTALL)      # bold
+    text = re.sub(r"__(.+?)__", r"\1", text, flags=re.DOTALL)          # bold (underscore)
+    text = re.sub(r"\*(.+?)\*", r"\1", text, flags=re.DOTALL)          # italic
+    text = re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"\1", text, flags=re.DOTALL)  # italic (_)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)         # headings
+    text = re.sub(r"^>\s?", "", text, flags=re.MULTILINE)              # blockquotes
+    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)       # bullet markers
+    text = re.sub(r"^\s*\d+[.)]\s+", "", text, flags=re.MULTILINE)     # numbered markers
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)   # [text](url) -> text
+    text = re.sub(r"^\s*([-*_]\s*){3,}$", "", text, flags=re.MULTILINE)  # horizontal rules
+    text = text.replace("*", "").replace("`", "")          # stray markers
+    text = re.sub(r"[ \t]+\n", "\n", text)                 # trailing spaces
+    text = re.sub(r"\n{2,}", "\n", text)                   # collapse blank runs
+    return text.strip()
+
+
+class ConvHistory:
+    """Short-term conversation memory, trimmed per the live llm_history_turns.
+
+    Messages are trimmed on every access instead of using a deque's fixed
+    maxlen, so changing llm_history_turns in assistant_config.json takes
+    effect on the next utterance without a restart.
+    """
+
+    def __init__(self) -> None:
+        self._items: deque = deque()
+
+    def maybe_expire(self, ttl_s: float, last_activity: float) -> bool:
+        """Clear stale exchanges after a long idle gap; True if cleared."""
+        if self._items and time.monotonic() - last_activity > ttl_s:
+            self._items.clear()
+            return True
+        return False
+
+    def add(self, user_text: str, assistant_text: str) -> None:
+        self._items.append({"role": "user", "content": user_text})
+        self._items.append({"role": "assistant", "content": assistant_text})
+
+    def trim(self, turns: int) -> None:
+        max_msgs = max(0, turns) * 2
+        while len(self._items) > max_msgs:
+            self._items.popleft()
+
+    def messages(self, turns: int) -> list | None:
+        """Recent exchanges to send (oldest first); None when stateless."""
+        self.trim(turns)
+        return list(self._items) if turns > 0 and self._items else None
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -> None:
     """Background thread: transcribe clips, query the LLM, print + speak replies."""
+    history = ConvHistory()
+    last_activity = time.monotonic()
     while True:
         clip = clip_q.get()
         t0 = time.monotonic()
+        cfg = _runtime_config()
+        turns = _cfg_int(cfg, "llm_history_turns", LLM_HISTORY_TURNS)
+        ttl = _cfg_float(cfg, "llm_history_ttl_s", LLM_HISTORY_TTL_S)
+        # Reset conversational memory after a long idle gap so stale exchanges
+        # don't leak into a new conversation.
+        if history.maybe_expire(ttl, last_activity):
+            print("[info] conversation memory cleared (idle)")
+        if turns <= 0:
+            history.clear()
+        t_stt = time.monotonic()
         try:
             raw, language = stt.transcribe(clip)
             text = " ".join(raw.split())
         except Exception as exc:  # noqa: BLE001
             print(f"[error] transcription failed: {exc}")
             continue
+        stt_s = time.monotonic() - t_stt
         dur = clip.size / SAMPLE_RATE
-        print(f"📝 Transcript ({dur:.1f}s, lang={language or '?'}): {text!r}")
+        print(f"📝 Transcript ({dur:.1f}s audio, stt {stt_s:.1f}s, "
+              f"lang={language or '?'}): {text!r}")
         if not text:
             print("[warn] empty transcript — nothing to send")
             continue
         try:
-            reply = ask_llm(text)
-            print(f"🤖 {reply}")
+            reply = ask_llm(text, history.messages(turns))
+            if reply:
+                print(f"🤖 {reply}")
             print(f"   (turnaround {time.monotonic() - t0:.1f}s)")
         except Exception as exc:  # noqa: BLE001
             print(f"[error] LLM request failed: {exc}")
             continue
-        if tts is None or not reply:
+        if not LLM_DRY_RUN and turns > 0 and reply:
+            history.add(text, reply)
+        last_activity = time.monotonic()
+        # Markdown is fine in the terminal but Piper would read out the
+        # symbols, so the spoken text gets a plain-text pass (toggleable).
+        spoken = _strip_markdown(reply) if _cfg_bool(cfg, "tts_strip_markdown", True) else reply
+        if tts is None or not reply or not spoken.strip():
             continue
         speaking.set()  # suppress wake-word re-trigger from our own voice
         try:
-            tts.speak(reply, detected=language, target=TTS_TARGET)
+            tts.speak(spoken, detected=language, target=TTS_TARGET)
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] TTS failed: {exc}")
         finally:
@@ -510,15 +775,23 @@ def on_hands(count: int) -> None:
 # Pipeline
 # --------------------------------------------------------------------------
 
+_URL_RE = re.compile(r"://[^/@\s]+:[^/@\s]+@")
+
+
+def _redact_url(url: str) -> str:
+    """Hide user:pass credentials in a URL so they never reach logs."""
+    return _URL_RE.sub("://***:***@", url)
+
+
 def run(url: str) -> int:
     stream = FastRTSP(url)
     try:
         stream.start()
     except RuntimeError as exc:
-        print(f"[error] {exc}", file=sys.stderr)
+        print(f"[error] {_redact_url(str(exc))}", file=sys.stderr)
         return 1
 
-    print(f"Connected: {url}")
+    print(f"Connected: {_redact_url(url)}")
 
     try:
         wakeword = load_wakeword()
@@ -545,7 +818,17 @@ def run(url: str) -> int:
     ts_ms = 0
 
     # ----- voice assistant: capture state + worker thread -----
-    stt = WhisperSTT(WHISPER_MODEL, WHISPER_DOWNLOAD_ROOT) if wakeword else None
+    stt = (
+        WhisperSTT(
+            WHISPER_MODEL,
+            WHISPER_DOWNLOAD_ROOT,
+            language=WHISPER_LANGUAGE,
+            beam=WHISPER_BEAM,
+            initial_prompt=WHISPER_INITIAL_PROMPT if WHISPER_LANGUAGE == "it" else None,
+        )
+        if wakeword
+        else None
+    )
     clip_q = queue.Queue(maxsize=3)
     vad = None
     speaking = threading.Event()

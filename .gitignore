@@ -7,6 +7,8 @@
 .tools
 python/.scratch
 .env
+python/assistant_config.json
+.scratch/
 __pycache__/
 *.py[cod]
 .pytest_cache/

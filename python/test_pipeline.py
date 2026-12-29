@@ -11,6 +11,7 @@ Usage:
 import argparse
 import sys
 import time
+import re
 
 import numpy as np
 
@@ -22,13 +23,17 @@ def main() -> int:
     ap.add_argument("url", help="RTSP URL to test")
     ap.add_argument("--seconds", type=float, default=8.0,
                     help="how long to sample the stream (default 8)")
+    ap.add_argument("--save-wav", metavar="PATH", default=None,
+                    help="also write the captured 16 kHz mono audio to this WAV file")
     args = ap.parse_args()
 
     stream = FastRTSP(args.url)
     try:
         stream.start(ready_timeout_s=15.0)
     except RuntimeError as exc:
-        print(f"FAIL: connect: {exc}")
+        # redact any credentials embedded in the URL before printing
+        msg = re.sub(r"://[^/@\s]+:[^/@\s]+@", "://***:***@", str(exc))
+        print(f"FAIL: connect: {msg}")
         return 1
 
     audio_samples = 0
@@ -36,6 +41,7 @@ def main() -> int:
     frame_shape = None
     audio_rms = 0.0
     audio_nonzero = 0
+    wav_parts: list = []
     deadline = time.monotonic() + args.seconds
 
     try:
@@ -45,6 +51,8 @@ def main() -> int:
                 audio_samples += chunk.size
                 audio_rms += float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
                 audio_nonzero += int(np.count_nonzero(chunk))
+                if args.save_wav:
+                    wav_parts.append(chunk.copy())
 
             frame = stream.get_frame()
             if frame is not None:
@@ -60,6 +68,16 @@ def main() -> int:
             if not chunk.size and frame is None:
                 time.sleep(0.01)
     finally:
+        if args.save_wav and wav_parts:
+            import wave
+
+            with wave.open(args.save_wav, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(np.concatenate(wav_parts).tobytes())
+            print(f"saved wav     : {args.save_wav} "
+                  f"({sum(p.size for p in wav_parts) / 16000.0:.1f}s)")
         stream.close()
 
     avg_rms = audio_rms / max(audio_samples / 16000.0, 1e-9)

@@ -18,9 +18,15 @@ text-to-speech all run on the local machine.
 - **Wake word** — openWakeWord's bundled `hey_jarvis` model (ONNX, ships inside
   the wheel).
 - **Voice-activity capture** — silero VAD records from speech onset until ~5 s
-  of trailing silence; hard cap 20 s (`MAX_CLIP_S` in `python/main.py`).
-- **Speech-to-text** — faster-whisper on CPU (int8); the `base` model is
-  downloaded to `python/models/` on first run.
+  of trailing silence; hard cap 30 s (`MAX_CLIP_S`, configurable).
+- **Speech-to-text** — faster-whisper on CPU (int8); the `medium` model is
+  downloaded to `python/models/` on first run (~1.5 GB). **Tuned for Italian**: the
+  language is forced to Italian by default (`WHISPER_LANGUAGE=it`) with beam
+  search decoding (`WHISPER_BEAM`), which is far more reliable than whisper's
+  auto-detection on short commands. ⚠️ Non-Italian speech will be transcribed
+  as Italian (and come out garbled) — set `WHISPER_LANGUAGE=auto` to let
+  whisper detect the language, or a specific code (`en`, `fr`, …) to force
+  another one.
 - **LLM** — any OpenAI-compatible server (`/v1/chat/completions`).
 - **Text-to-speech** — Piper neural voices, Italian/English auto-detected from
   the reply. Plays on the PC by default; with `TTS_TARGET=camera` the audio is
@@ -97,7 +103,7 @@ python3 -m venv .venv
 No manual model downloads are needed — on first run these are fetched
 automatically into `python/models/` (gitignored):
 
-- whisper `base` weights (faster-whisper; change size with `WHISPER_MODEL`)
+- whisper `medium` weights (faster-whisper; change size with `WHISPER_MODEL`)
 - `hand_landmarker.task` (MediaPipe)
 - Piper voices `it_IT-paola-medium` + `en_US-lessac-medium`
 
@@ -112,19 +118,64 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | --- | --- | --- |
 | `RTSP_URL` | — | `rtsp://USER:PASS@CAM_IP:554/stream1` (or pass as argv[1]) |
 | `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
-| `LLM_MODEL` | *(auto)* | Model id. **Set this explicitly** — auto-detect picks `data[0]` of `/models`, which may not be the loaded model |
+| `LLM_MODEL` | *(auto)* | Model id to use. Auto-detect prefers a model the server reports as `loaded` (avoids triggering a load that can collide with the resident model on constrained VRAM/RAM); set explicitly to pin a specific model |
 | `LLM_API_KEY` | *(empty)* | Bearer token, if your server requires one |
-| `LLM_MAX_TOKENS` | `512` | Max reply tokens |
+| `LLM_MAX_TOKENS` | `1024` | Ceiling on reply length, not a target — generation stops at the model's natural end, so short replies are unaffected |
 | `LLM_TIMEOUT_S` | `300` | Request timeout (first call may load the model) |
 | `LLM_DRY_RUN` | off | Print the LLM request instead of sending it |
-| `WHISPER_MODEL` | `base` | `tiny` / `base` / `small` / `medium` |
+| `LLM_HISTORY_TURNS` | `3` | Recent exchanges kept as conversation memory so follow-ups have context; `0` = stateless (hot-swappable via `assistant_config.json`) |
+| `LLM_HISTORY_TTL_S` | `600` | Clear the memory after this many idle seconds (stale context won't leak into a new conversation; hot-swappable) |
+| `LLM_ENABLE_THINKING` | `off` | Thinking channel for reasoning models (e.g. Qwen4): `off` = never think (fastest, good for commands); `on` = always think (best for complex questions); `auto` = decide per utterance (see below). Hot-swappable via `assistant_config.json` |
+| `WHISPER_MODEL` | `medium` | `tiny` / `base` / `small` / `medium` — default tuned for Italian accuracy on CPU (~2.8 s per utterance) |
+| `WHISPER_LANGUAGE` | `it` | language policy: `it` forces Italian (default — tuned for it, most reliable); any ISO code (`en`, `fr`, …) forces that language; `auto` / `detect` / `none` lets whisper detect it (weaker on short phrases) |
+| `WHISPER_BEAM` | `5` | beam size (`1` = greedy: faster, less accurate) |
+| `WHISPER_VAD_FILTER` | on | silero VAD inside whisper: drops silence, prevents hallucinated text on silent clips |
 | `VAD_THRESHOLD` | `0.5` | silero speech probability threshold |
+| `SILENCE_END_S` | `5.0` | stop capture after this much trailing silence |
+| `MAX_CLIP_S` | `30.0` | hard cap on capture length |
+| `PREROLL_S` / `MIN_CLIP_S` | `2.0` / `0.8` | pre-wake audio kept / min clip length |
+| `NO_SPEECH_ABORT_S` / `FIXED_CAPTURE_S` | `8.0` / `6.0` | abort on silence after wake / fallback capture length |
 | `TTS_ENABLED` | `1` | `0` disables spoken output |
 | `TTS_TARGET` | `pc` | `pc` \| `camera` \| `both` |
 | `TTS_VOICE` | *(auto)* | `it`, `en`, or a full voice id like `it_IT-paola-medium` |
 | `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
 | `CAMERA_PASS` | — | Camera password; `probe_tapo.py`, and fallback cloud password for talkback |
 | `TAPO_PASS` / `TAPO_PASS_CLOUD` | — | Talk playback (`TTS_TARGET=camera`): camera local account password and TP-Link cloud password (same values as `python/example.py`) |
+
+### Runtime tuning (hot swap)
+
+`python/assistant_config.json` overrides the env vars above and is re-read
+whenever the file changes — edit it **while the assistant is running** to A/B
+configurations without restarting:
+
+```json
+{
+  "llm_enable_thinking": "auto",
+  "llm_max_tokens": 1024,
+  "llm_history_turns": 3,
+  "llm_history_ttl_s": 600,
+  "tts_strip_markdown": true
+}
+```
+
+- `llm_enable_thinking` — `off`: never think (fastest for commands); `on`:
+  always think (the model takes its time to reason — best for complex
+  questions); `auto`: decide per utterance. Under `auto`, requests that look
+  like explanation/analysis ("spiega perché…", "raccontami…", "why…", or
+  utterances of 12+ words) get the thinking channel, while short commands
+  ("che ore sono", "imposta un timer di 5 minuti") answer immediately.
+- `llm_max_tokens` — reply-length ceiling per request (not a target).
+- `llm_history_turns` — how many recent exchanges are kept as context for
+  follow-ups ("e domattina?"); `0` makes the assistant stateless.
+- `llm_history_ttl_s` — clear the memory after this many idle seconds.
+- `tts_strip_markdown` — when `true` (default), markdown markup is removed
+  from the spoken text so Piper doesn't read out asterisks and backticks;
+  the printed reply keeps its formatting. Set `false` to speak it raw.
+
+The file is git-ignored (like `.env`); unknown keys are ignored. Every request
+logs its decision, e.g. `[llm] thinking: on (auto: complex request)`. Note
+that thinking is deeper *reasoning* within the model's knowledge — it is not
+web research.
 
 ## Run
 
@@ -136,7 +187,7 @@ LLM_MODEL=your-model-id \
 # or: .venv/bin/python main.py "rtsp://USER:PASS@CAM_IP:554/stream1"
 ```
 
-Say **"hey jarvis"**, then speak (up to 20 s; it stops after 5 s of silence).
+Say **"hey jarvis"**, then speak (up to 30 s; it stops after 5 s of silence).
 The transcript and the LLM reply are printed, and the reply is spoken aloud.
 
 Quick TTS smoke test (no camera required):
@@ -144,6 +195,35 @@ Quick TTS smoke test (no camera required):
 ```sh
 python/say "Ciao, come stai?"
 ```
+
+## Testing transcription quality
+
+Record a clip straight from the camera mic (credentials are read from
+`python/.env`, nothing to type):
+
+```sh
+cd python
+./record_clip.sh timer_pasta 12        # saves .scratch/timer_pasta.wav
+```
+
+Score it against what you actually said — compares the old pipeline config
+(`base` model, language auto-detect, greedy) with the new one (`small`,
+forced Italian, beam 5, Italian prompt, silence VAD):
+
+```sh
+.venv/bin/python ab_transcribe.py .scratch/timer_pasta.wav \
+    --expect "imposta un timer di dieci minuti"
+```
+
+For a batch of clips, write a manifest (`name|expected phrase`, one per line,
+`#` comments allowed) and run:
+
+```sh
+.venv/bin/python score_clips.py my_manifest.txt
+```
+
+It prints a per-clip table (language, word recall old vs new, decode time)
+plus the mean word recall of the new config.
 
 ## Notes & troubleshooting
 
