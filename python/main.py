@@ -23,6 +23,7 @@ Usage:
 Customise behaviour by editing the on_wakeword() / on_hands() hooks below,
 or the constants in the "Voice assistant" config block (env vars:
 WAKEWORD_MODEL, WAKEWORD_THRESHOLD, WHISPER_MODEL, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_DRY_RUN,
+WAKEWORD_PATIENCE,
 TTS_ENABLED, TTS_TARGET, TTS_VOICE, TIMERS_ENABLED, TIMERS_MAX,
 TIMER_SOUND, CAMERA_IP, CAMERA_USER, CAMERA_PASS, ...).
 
@@ -201,15 +202,24 @@ class FastRTSP:
 # --------------------------------------------------------------------------
 
 WAKEWORD_THRESHOLD = float(os.environ.get("WAKEWORD_THRESHOLD", "0.5"))
+# Consecutive 80 ms slots at/above the threshold required before a wake fires.
+# The custom Italian "jarvis" model scores a wake as a short 3-6 slot burst,
+# so a single hot slot is a weak signal. Measured on 10.7 h of real audio
+# (threshold 0.5): patience 1 => ~2.4 false wakes/hr, 2 => ~0.8, 3 => ~0.35,
+# 4 => ~0.09; recall on 130 held-out clips: ~99% (p1-p2), ~86-90% (p3),
+# ~62-87% (p4). Patience 1 restores the old single-slot behaviour.
+WAKEWORD_PATIENCE = int(os.environ.get("WAKEWORD_PATIENCE", "3"))
 WAKEWORD_COOLDOWN_S = 4.0  # ignore repeat detections for this long
 # Wake-word model selection. May be either:
 #   - a substring of a model file name (e.g. "alexa", "hey_jarvis", "jarvis"), or
 #   - a direct path to a custom .onnx model (e.g. a freshly trained Italian
 #     "jarvis"). Models dropped into python/models/ (next to hand_landmarker.task)
 #     are picked up automatically and take precedence over bundled ones.
-# Default is the interim "alexa" (easy to say in Italian) until a custom Italian
-# "jarvis" model is trained; point WAKEWORD_MODEL at it afterwards.
-WAKEWORD_MODEL = os.environ.get("WAKEWORD_MODEL", "alexa")
+# Default is the custom Italian "jarvis" (python/models/jarvis.onnx; custom
+# models take precedence over bundled ones). If that file is missing, the
+# "jarvis" substring falls back to the bundled English hey_jarvis; a name that
+# matches nothing falls back to alexa (with a warning).
+WAKEWORD_MODEL = os.environ.get("WAKEWORD_MODEL", "jarvis")
 
 
 def _wakeword_candidates():
@@ -276,6 +286,24 @@ def load_wakeword():
     except TypeError:
         names = [os.path.splitext(os.path.basename(p))[0] for p in paths]
         return Model(wakeword_models=names)  # older API
+
+
+def _wakeword_slot(name: str, score: float, now: float, wake_run: dict[str, int],
+                   last_wake: float, speaking: threading.Event) -> bool:
+    """Process one 80 ms prediction slot; return True when a wake should fire.
+
+    Updates the per-model consecutive-slot counter in `wake_run` (a fire needs
+    WAKEWORD_PATIENCE consecutive slots at/above WAKEWORD_THRESHOLD, the cooldown
+    must have elapsed, and the assistant must not be speaking). Mirrors the
+    measured logic in training/patience_sim.py. On a fire the caller must set
+    `last_wake = now` and reset `wake_run[name] = 0` so the next wake needs a
+    fresh streak.
+    """
+    run = wake_run.get(name, 0) + 1 if score >= WAKEWORD_THRESHOLD else 0
+    wake_run[name] = run
+    return (run >= WAKEWORD_PATIENCE
+            and now - last_wake > WAKEWORD_COOLDOWN_S
+            and not speaking.is_set())  # don't re-trigger on our own TTS voice
 
 
 # --------------------------------------------------------------------------
@@ -1263,11 +1291,13 @@ def run(url: str) -> int:
     print(
         "Listening: "
         f"wakeword={model_names or 'OFF'}, "
+        f"thr={WAKEWORD_THRESHOLD}, patience={WAKEWORD_PATIENCE}, "
         f"hands={'ON' if hands else 'OFF'}"
     )
 
     audio_acc = np.empty(0, dtype=np.int16)
     last_wake = 0.0
+    wake_run: dict[str, int] = {}  # per-model consecutive above-threshold slots
     last_hands = 0.0
     thumbs_since: float | None = None  # gesture-stop hold tracking
     ts_ms = 0
@@ -1391,10 +1421,10 @@ def run(url: str) -> int:
                             preds = wakeword.predict(pcm)
                             now = time.monotonic()
                             for name, score in preds.items():
-                                if (score > WAKEWORD_THRESHOLD
-                                        and now - last_wake > WAKEWORD_COOLDOWN_S
-                                        and not speaking.is_set()):  # don't re-trigger on our own TTS voice
+                                if _wakeword_slot(name, score, now, wake_run,
+                                                  last_wake, speaking):
                                     last_wake = now
+                                    wake_run[name] = 0  # require a fresh streak for the next wake
                                     on_wakeword(name, float(score))
                                     if not listening:
                                         listening = True

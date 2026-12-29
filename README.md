@@ -9,7 +9,7 @@ A fully local voice assistant that runs against an RTSP IP camera (developed on 
 Tapo TC70; any camera exposing an RTSP stream with audio works):
 
 ```
-RTSP audio ──► openWakeWord (wake word, default "alexa") ──► capture until you stop talking
+RTSP audio ──► openWakeWord (wake word, default "jarvis") ──► capture until you stop talking
             ──► faster-whisper STT ──► local LLM (OpenAI-compatible API)
             ──► Piper TTS ──► spoken reply (PC speakers, or camera talkback)
 ```
@@ -20,9 +20,11 @@ text-to-speech all run on the local machine.
 ## Features
 
 - **Wake word** — openWakeWord; the bundled ONNX models ship inside the wheel.
-  Defaults to the `alexa` model (easy to say in Italian); set `WAKEWORD_MODEL`
-  to pick another bundled model or a custom `.onnx` (e.g. a self-trained one
-  dropped into `python/models/`).
+  Defaults to the custom Italian `jarvis` model (`python/models/jarvis.onnx`);
+  set `WAKEWORD_MODEL` to pick a bundled model (`alexa`, `hey_jarvis`, ...) or
+  a direct `.onnx` path. A wake fires only after `WAKEWORD_PATIENCE`
+  consecutive above-threshold 80 ms slots — isolated noise spikes don't trigger
+  it (measured: ~7x fewer false wakes at threshold 0.5 / patience 3).
 - **Voice-activity capture** — silero VAD records from speech onset until ~5 s
   of trailing silence; hard cap 30 s (`MAX_CLIP_S`, configurable).
 - **Speech-to-text** — faster-whisper on CPU (int8); the `medium` model is
@@ -139,6 +141,15 @@ Wake-word models ship inside the openwakeword wheel. Custom `.onnx` models can b
 dropped into `python/models/` and selected with `WAKEWORD_MODEL` (custom models
 take precedence over bundled ones).
 
+Detections use a patience filter: a wake fires only after `WAKEWORD_PATIENCE`
+consecutive 80 ms slots at/above `WAKEWORD_THRESHOLD` (plus a 4 s cooldown).
+Measured on 10.7 h of real room audio with the custom Italian "jarvis" model
+(threshold 0.5): patience 1 → ~2.4 false wakes/hr, 2 → ~0.8, 3 → ~0.35,
+4 → ~0.09; recall on 130 held-out clips: ~99% (patience 1–2), ~86–90%
+(patience 3), ~62–87% (patience 4). The default (3) trades a few percent of
+recall for ~7x fewer false wakes; set `WAKEWORD_PATIENCE=1` for the old
+single-slot behaviour.
+
 ## Configuration
 
 Everything is configured via environment variables (defaults shown). Keep
@@ -147,8 +158,9 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RTSP_URL` | — | `rtsp://USER:PASS@CAM_IP:554/stream1` (or pass as argv[1]) |
-| `WAKEWORD_MODEL` | `alexa` | Wake-word model: a substring of a bundled model (`alexa`, `hey_jarvis`, `hey_marvin`, `timer`, `weather`), or a path to a custom `.onnx` (e.g. one in `python/models/`) |
+| `WAKEWORD_MODEL` | `jarvis` | Wake-word model: a substring of a bundled model (`alexa`, `hey_jarvis`, `hey_marvin`, `timer`, `weather`), or a custom `.onnx` in `python/models/`. Default `jarvis` = the custom Italian model; falls back to the bundled `hey_jarvis` if that file is missing |
 | `WAKEWORD_THRESHOLD` | `0.5` | Detection confidence threshold (0–1); lower = more sensitive, more false positives |
+| `WAKEWORD_PATIENCE` | `3` | Consecutive above-threshold 80 ms slots required before a wake fires; higher = fewer false wakes, slightly lower recall (`1` = old single-slot behaviour) |
 | `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
 | `LLM_MODEL` | *(auto)* | Model id to use. Auto-detect prefers a model the server reports as `loaded` (avoids triggering a load that can collide with the resident model on constrained VRAM/RAM); set explicitly to pin a specific model |
 | `LLM_API_KEY` | *(empty)* | Bearer token, if your server requires one |
@@ -387,7 +399,7 @@ LLM_MODEL=your-model-id \
 # or: .venv/bin/python main.py "rtsp://USER:PASS@CAM_IP:554/stream1"
 ```
 
-Say the wake word (**"alexa"** by default — change with `WAKEWORD_MODEL`), then
+Say the wake word (**"jarvis"** by default — change with `WAKEWORD_MODEL`), then
 speak (up to 30 s; it stops after 5 s of silence).
 The transcript and the LLM reply are printed, and the reply is spoken aloud.
 
