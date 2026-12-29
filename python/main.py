@@ -9,8 +9,11 @@ for wake-word detection and RGB frames to MediaPipe's HandLandmarker
 Voice assistant: when a wake word fires, the last ~1 s of audio plus
 everything up to a pause is captured, transcribed with faster-whisper
 (CPU), sent to a local OpenAI-compatible LLM endpoint, and the reply is
-spoken aloud with Piper TTS (Italian voice by default). Set LLM_DRY_RUN=1
-to only print the request and TTS_ENABLED=0 to disable speech output.
+spoken aloud with Piper TTS (Italian voice by default). The LLM can also
+invoke skills (harness in python/skills.py — e.g. timers, python/timers.py);
+the skill registry is rendered into the system prompt automatically.
+Set LLM_DRY_RUN=1 to only print the request, TTS_ENABLED=0 to disable
+speech output, and TIMERS_ENABLED=0 to switch the skills off.
 
 Usage:
     python main.py rtsp://user:pass@camera:554/stream1
@@ -19,20 +22,26 @@ Usage:
 Customise behaviour by editing the on_wakeword() / on_hands() hooks below,
 or the constants in the "Voice assistant" config block (env vars:
 WHISPER_MODEL, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_DRY_RUN,
-TTS_ENABLED, TTS_TARGET, TTS_VOICE, CAMERA_IP, CAMERA_USER, CAMERA_PASS,
-...).
+TTS_ENABLED, TTS_TARGET, TTS_VOICE, TIMERS_ENABLED, TIMERS_MAX,
+TIMER_SOUND, CAMERA_IP, CAMERA_USER, CAMERA_PASS, ...).
 """
 
 import ctypes
+import math
 import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
 from collections import deque
+from typing import Callable
 
 import numpy as np
+
+import skills  # skills harness (python/skills.py); skill modules self-register
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -266,6 +275,41 @@ def load_hands():
         return None
 
 
+# Ringtone stop gesture: a steady thumbs-up (while a ring is playing — the
+# main loop gates on _ring_active()).  Held this long before it counts.
+HAND_STOP_HOLD_S = float(os.environ.get("HAND_STOP_HOLD_S", "0.4"))
+
+# Thumbs-up geometry from the 21 hand landmarks (MediaPipe indexing:
+# 0=wrist, 4=thumb tip, 9=middle MCP, finger i has MCP/PIP/DIP/TIP at
+# 5i..5i+3 for i=1..4).  Image coordinates: y grows downward.
+_THUMB_TIP, _THUMB_MCP, _MIDDLE_MCP, _WRIST = 4, 2, 9, 0
+_CURLED_FINGERS = ((8, 6), (12, 10), (16, 14), (20, 18))  # (tip, pip) pairs
+
+
+def _is_thumbs_up(hand) -> bool:
+    """Heuristic thumbs-up: a fist (all four fingers curled) with the thumb
+    extended away from the palm and pointing up in image space.
+
+    Curled = tip closer to the wrist than the finger's PIP joint — true
+    regardless of how the hand is rotated.  Extended = thumb tip clearly
+    farther from the middle MCP than a folded thumb would be.  Up = tip
+    above both the thumb MCP and the wrist."""
+    def dist(a, b) -> float:
+        return math.hypot(a.x - b.x, a.y - b.y)
+
+    wrist = hand[_WRIST]
+    palm = dist(wrist, hand[_MIDDLE_MCP])
+    if palm < 1e-6:
+        return False
+    if not all(dist(hand[t], wrist) < dist(hand[p], wrist)
+               for t, p in _CURLED_FINGERS):
+        return False  # fingers extended — not a fist
+    if dist(hand[_THUMB_TIP], hand[_MIDDLE_MCP]) < 0.7 * palm:
+        return False  # thumb folded across the palm
+    tip, mcp = hand[_THUMB_TIP], hand[_THUMB_MCP]
+    return tip.y < mcp.y and tip.y < wrist.y
+
+
 # --------------------------------------------------------------------------
 # Voice assistant — wake word -> clip -> STT (faster-whisper) -> local LLM
 # --------------------------------------------------------------------------
@@ -324,15 +368,38 @@ if LLM_ENABLE_THINKING in ("1", "true", "yes"):
 TTS_ENABLED = os.environ.get("TTS_ENABLED", "1").lower() in ("1", "true", "yes")
 TTS_TARGET = os.environ.get("TTS_TARGET", "pc").strip().lower()  # pc|camera|both
 
+# Skills harness: the LLM invokes registered skills by emitting a
+# SKILL: {...} line in its reply (protocol + parser in python/skills.py).
+# Timers are the first skill set; importing python/timers.py registers them.
+# TIMERS_ENABLED=0 turns the whole skill system off (model sees no skills and
+# keeps the old "I can't do that" honesty).
+TIMERS_ENABLED = os.environ.get("TIMERS_ENABLED", "1").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+if TIMERS_ENABLED:
+    import timers  # noqa: F401 — import side effect registers timer_set/list/cancel
+else:
+    timers = None
+
 ASSISTANT_SYSTEM_PROMPT = (
     "You are a concise voice assistant embedded in a smart camera. "
     "The following user utterance was transcribed from live speech. "
     "Answer briefly and conversationally; your reply may be read aloud. "
-    "You can chat, answer questions, and give information, but you cannot "
-    "control smart-home devices, set real timers, or perform other actions. "
+    "You can chat, answer questions, and give information, and you can act "
+    "for the user through the skills listed below — anything not in that "
+    "list is impossible (no smart-home control, no device actions). "
     "Never claim to have done something you cannot actually do; if the user "
     "asks for an action you cannot perform, say so briefly and politely."
 )
+
+
+def build_system_prompt() -> str:
+    """Base prompt + the auto-generated skills section (what the model may do)."""
+    parts = [ASSISTANT_SYSTEM_PROMPT]
+    section = skills.render_prompt()
+    if section:
+        parts.append(section)
+    return "\n\n".join(parts)
 
 
 def _bundled_silero_path() -> str:
@@ -592,7 +659,7 @@ def build_llm_request(text: str, history: list | None = None) -> tuple:
     cfg = _runtime_config()
     base = LLM_BASE_URL.rstrip("/")
     model = LLM_MODEL or _detected_llm_model or _detect_llm_model(base)
-    messages = [{"role": "system", "content": ASSISTANT_SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": build_system_prompt()}]
     if history:
         messages.extend(history)
     messages.append({"role": "user", "content": text})
@@ -702,12 +769,253 @@ class ConvHistory:
         return len(self._items)
 
 
+def _announce(tts, speaking: threading.Event, text: str) -> None:
+    """Speak an unsolicited message through the normal TTS path (timer expiry
+    when no ringtone file is configured)."""
+    print(f"⏰ {text}")
+    if tts is None:
+        return
+    speaking.set()  # suppress wake-word re-trigger from our own voice
+    try:
+        tts.speak(text, detected="it", target=TTS_TARGET)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] TTS failed: {exc}")
+    finally:
+        speaking.clear()
+
+
+# Timer-expiry ringtone: python/ringtones/ (or the TIMER_SOUND override),
+# routed like the voice — TTS_TARGET decides pc / camera / both.  Everything
+# runs in background threads so long files never block the worker's polling.
+# PC player order mirrors tts.play_pc: PipeWire/Pulse desktop players first
+# (they honour the default sink, e.g. BT headphones), ffplay last; they decode
+# MP3 natively.  The camera route streams the file straight through pytapo's
+# Talk (PiperTTS.play_camera_file) — no PCM round-trip either.
+# A ringing session is stoppable: a steady thumbs-up to the camera (see
+# _is_thumbs_up) cancels it on every active target, and TIMER_RING_MAX_S caps
+# the duration so a forgotten ring never plays forever (0 = no cap).
+_RING_EXT = (".mp3", ".wav", ".ogg", ".flac")
+# Hard cap on ringtone duration; the ring stops itself after this many
+# seconds even if nobody stops it.  0 disables the cap.
+TIMER_RING_MAX_S = float(os.environ.get("TIMER_RING_MAX_S", "600"))
+# Spoken acknowledgement after a gesture stop (through the normal TTS path;
+# just printed when TTS is disabled).
+RING_STOP_CONFIRM = "Va bene, ho fermato il suono."
+
+
+class _RingSession:
+    """One ringtone playback on one speaker target.  Can be stopped early —
+    by the stop gesture or the duration cap — from any thread: ``stop()``
+    fires the abort callable once playback has attached it (or immediately
+    if playback hasn't started yet)."""
+
+    def __init__(self) -> None:
+        self.stopped = threading.Event()
+        self.cap_timer: threading.Timer | None = None
+        self._lock = threading.Lock()
+        self._cancel: Callable[[], None] | None = None
+
+    def attach_cancel(self, cancel: Callable[[], None]) -> None:
+        """Register the abort callable; stops at once if already stopped
+        (the ring was cancelled while playback was still starting)."""
+        with self._lock:
+            self._cancel = cancel
+            already = self.stopped.is_set()
+        if already:
+            self._fire(cancel)
+
+    def detach_cancel(self) -> None:
+        with self._lock:
+            self._cancel = None
+
+    def stop(self) -> None:
+        self.stopped.set()
+        with self._lock:
+            cancel = self._cancel
+        if cancel is not None:
+            self._fire(cancel)
+
+    @staticmethod
+    def _fire(cancel: Callable[[], None]) -> None:
+        try:
+            cancel()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] ringtone stop failed: {exc}")
+
+
+_ring_lock = threading.Lock()
+_ring_sessions: list[_RingSession] = []
+
+
+def _new_ring_session() -> _RingSession:
+    """Create + register a session and start its duration cap timer."""
+    session = _RingSession()
+    if TIMER_RING_MAX_S > 0:
+        session.cap_timer = threading.Timer(TIMER_RING_MAX_S, session.stop)
+        session.cap_timer.daemon = True
+        session.cap_timer.start()
+    with _ring_lock:
+        _ring_sessions.append(session)
+    return session
+
+
+def _end_ring_session(session: _RingSession) -> None:
+    """Unregister a finished session and cancel its cap timer."""
+    if session.cap_timer is not None:
+        session.cap_timer.cancel()
+    with _ring_lock:
+        try:
+            _ring_sessions.remove(session)
+        except ValueError:
+            pass
+
+
+def _ring_active() -> bool:
+    with _ring_lock:
+        return bool(_ring_sessions)
+
+
+def _ring_stop_all() -> int:
+    """Stop every active ringtone (gesture stop); returns how many were
+    ringing."""
+    with _ring_lock:
+        sessions = list(_ring_sessions)
+    for session in sessions:
+        session.stop()
+    return len(sessions)
+
+
+def _resolve_ringtone() -> str | None:
+    """Ringtone file for timer expiry: TIMER_SOUND (explicit path) wins,
+    else the first audio file (sorted) in python/ringtones/.  None when
+    neither exists — expiry then falls back to the spoken announcement."""
+    explicit = os.environ.get("TIMER_SOUND", "").strip()
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    ring_dir = os.path.join(_HERE, "ringtones")
+    try:
+        candidates = sorted(
+            os.path.join(ring_dir, f)
+            for f in os.listdir(ring_dir)
+            if f.lower().endswith(_RING_EXT)
+        )
+    except OSError:
+        return None
+    return candidates[0] if candidates else None
+
+
+def _play_ringtone(path: str) -> bool:
+    """Start playing *path* on the PC (non-blocking).  Returns False when no
+    player is available, so the caller can fall back to speech.  The player
+    runs as a subprocess we keep a handle to, so a gesture stop (or the
+    duration cap) can terminate it; a stop is never mistaken for a player
+    failure that would fall through to the next player."""
+    cmds: list[list[str]] = []
+    for name in ("pw-play", "paplay", "ffplay"):
+        exe = shutil.which(name)
+        if not exe:
+            continue
+        if name == "ffplay":
+            cmds.append([exe, "-nodisp", "-autoexit", "-loglevel", "error", path])
+        else:
+            cmds.append([exe, path])
+    if not cmds:
+        return False
+    session = _new_ring_session()
+
+    def _run() -> None:
+        try:
+            for cmd in cmds:
+                if session.stopped.is_set():
+                    break
+                try:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[warn] ringtone player failed: {exc}")
+                    continue
+                session.attach_cancel(proc.terminate)
+                try:
+                    rc = proc.wait()
+                finally:
+                    session.detach_cancel()
+                if session.stopped.is_set():
+                    break  # stopped by gesture/cap — not a player failure
+                if rc == 0:
+                    break
+                print(f"[warn] {cmd[0]} exited {rc}; trying next player")
+        finally:
+            _end_ring_session(session)
+
+    threading.Thread(target=_run, daemon=True, name="ringtone").start()
+    return True
+
+
+def _play_ringtone_camera(tts, path: str) -> bool:
+    """Stream the ringtone file to the camera speaker in a background thread
+    (the Talk stream blocks until the file finishes — a long ringtone must
+    never stall the worker's polling loop).  Returns True when the thread was
+    started; playback failures are warned from inside the thread.  A stop
+    cancels the stream task, which pytapo's Talk turns into an FFmpeg
+    terminate + speaker release."""
+    if tts is None:
+        return False
+    session = _new_ring_session()
+
+    def _run() -> None:
+        try:
+            ok = False
+            try:
+                ok = tts.play_camera_file(path, register_cancel=session.attach_cancel)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[warn] camera ringtone failed: {exc}")
+            if not ok and not session.stopped.is_set():
+                print("[warn] camera ringtone did not play")
+        finally:
+            _end_ring_session(session)
+
+    threading.Thread(target=_run, daemon=True, name="ringtone-camera").start()
+    return True
+
+
+def _ring_on_targets(tts, path: str) -> bool:
+    """Play the expiry ringtone on the speakers enabled by TTS_TARGET — the
+    same routing the voice uses.  'both' rings PC and camera simultaneously
+    (an alert, not a message: no reason to ring twice in sequence).  Returns
+    True when at least one target was started."""
+    played = False
+    if TTS_TARGET in ("pc", "both") and _play_ringtone(path):
+        played = True
+    if TTS_TARGET in ("camera", "both") and _play_ringtone_camera(tts, path):
+        played = True
+    return played
+
+
 def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -> None:
-    """Background thread: transcribe clips, query the LLM, print + speak replies."""
+    """Background thread: announce due timers, transcribe clips, query the LLM,
+    dispatch any skill call in the reply, print + speak the result."""
     history = ConvHistory()
     last_activity = time.monotonic()
     while True:
-        clip = clip_q.get()
+        # Timer expiry: polled every ~250 ms even while idle, so the ringtone
+        # never waits on a wake word.  The ring follows TTS_TARGET (pc /
+        # camera / both); the spoken announcement is the fallback when no
+        # ringtone file is configured.
+        if timers is not None:
+            for fired in timers.poll_due():
+                label = fired.get("label", "")
+                what = f"Timer '{label}'" if label else "Timer"
+                ring = _resolve_ringtone()
+                if ring and _ring_on_targets(tts, ring):
+                    print(f"⏰ {what} scaduto "
+                          f"({timers.fmt_duration(fired['seconds'])}) — "
+                          f"🔔 {os.path.basename(ring)} [{TTS_TARGET}]")
+                else:
+                    _announce(tts, speaking, fired["announce_text"])
+        try:
+            clip = clip_q.get(timeout=0.25)
+        except queue.Empty:
+            continue
         t0 = time.monotonic()
         cfg = _runtime_config()
         turns = _cfg_int(cfg, "llm_history_turns", LLM_HISTORY_TURNS)
@@ -734,19 +1042,29 @@ def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -
             continue
         try:
             reply = ask_llm(text, history.messages(turns))
-            if reply:
-                print(f"🤖 {reply}")
-            print(f"   (turnaround {time.monotonic() - t0:.1f}s)")
         except Exception as exc:  # noqa: BLE001
             print(f"[error] LLM request failed: {exc}")
             continue
-        if not LLM_DRY_RUN and turns > 0 and reply:
-            history.add(text, reply)
+        # Skill dispatch: if the reply contains a SKILL invocation, run it and
+        # speak the skill's result instead of the raw reply text.
+        said = reply
+        call = skills.parse_skill_call(reply) if reply else None
+        if call:
+            name, args, _rest = call
+            print(f"🤖 {reply}")  # raw model output — the SKILL line stays visible
+            result = skills.execute(name, args)
+            print(f"🛠️ skill {name} -> {'ok' if result.ok else 'FAILED'}: {result.text}")
+            said = result.text
+        elif said:
+            print(f"🤖 {said}")
+        print(f"   (turnaround {time.monotonic() - t0:.1f}s)")
+        if not LLM_DRY_RUN and turns > 0 and said:
+            history.add(text, said)
         last_activity = time.monotonic()
         # Markdown is fine in the terminal but Piper would read out the
         # symbols, so the spoken text gets a plain-text pass (toggleable).
-        spoken = _strip_markdown(reply) if _cfg_bool(cfg, "tts_strip_markdown", True) else reply
-        if tts is None or not reply or not spoken.strip():
+        spoken = _strip_markdown(said) if _cfg_bool(cfg, "tts_strip_markdown", True) else said
+        if tts is None or not said or not spoken.strip():
             continue
         speaking.set()  # suppress wake-word re-trigger from our own voice
         try:
@@ -815,6 +1133,7 @@ def run(url: str) -> int:
     audio_acc = np.empty(0, dtype=np.int16)
     last_wake = 0.0
     last_hands = 0.0
+    thumbs_since: float | None = None  # gesture-stop hold tracking
     ts_ms = 0
 
     # ----- voice assistant: capture state + worker thread -----
@@ -956,6 +1275,29 @@ def run(url: str) -> int:
                     if now - last_hands > HANDS_COOLDOWN_S:
                         last_hands = now
                         on_hands(len(result.hand_landmarks))
+                    # Ringtone stop gesture: a steady thumbs-up, counted only
+                    # while a ring is playing — no accidental stops in normal
+                    # use, and the hold time filters passing hand movements.
+                    if _ring_active():
+                        if any(_is_thumbs_up(h) for h in result.hand_landmarks):
+                            if thumbs_since is None:
+                                thumbs_since = now
+                            elif now - thumbs_since >= HAND_STOP_HOLD_S:
+                                thumbs_since = None
+                                n = _ring_stop_all()
+                                print(f"👍 Thumbs-up — ringtone stopped "
+                                      f"({n} source{'s' if n != 1 else ''})")
+                                if tts is not None:
+                                    threading.Thread(
+                                        target=_announce,
+                                        args=(tts, speaking, RING_STOP_CONFIRM),
+                                        daemon=True,
+                                        name="ring-stop-confirm",
+                                    ).start()
+                        else:
+                            thumbs_since = None
+                else:
+                    thumbs_since = None
 
             # ----- liveness / pacing -----
             if not stream.is_alive():

@@ -28,12 +28,17 @@ text-to-speech all run on the local machine.
   whisper detect the language, or a specific code (`en`, `fr`, …) to force
   another one.
 - **LLM** — any OpenAI-compatible server (`/v1/chat/completions`).
+- **Skills** — the model can *act*, not just chat: it invokes registered
+  skills (timers out of the box — real timers that ring on expiry). The
+  registry is rendered into the system prompt automatically; adding a
+  capability = one module + one import. See [Skills](#skills-harness).
 - **Text-to-speech** — Piper neural voices, Italian/English auto-detected from
   the reply. Plays on the PC by default; with `TTS_TARGET=camera` the audio is
   written to a temporary MP3 and streamed to the camera's speaker via pytapo's
   Talk session.
 - **Hand detection** — MediaPipe hand landmarker prints `✋ Hands detected`
-  (a side channel usable for gestures).
+  (a side channel usable for gestures). A steady **thumbs-up** while a timer
+  ringtone is playing stops it on every speaker.
 
 ## Repository layout
 
@@ -43,6 +48,10 @@ text-to-speech all run on the local machine.
 | `Makefile` | builds `librtsp_demuxer.so` |
 | `python/main.py` | the assistant pipeline (ctypes bridge to the C library) |
 | `python/tts.py` | Piper TTS backends (PC playback / camera talkback) |
+| `python/skills.py` | Skills harness: registry, prompt rendering, invocation parser, dispatcher |
+| `python/timers.py` | Timer skills (`timer_set` / `timer_list` / `timer_cancel`) + in-process scheduler |
+| `python/ringtones/` | Timer-expiry ringtone(s) — first audio file plays on expiry, routed per `TTS_TARGET` (`TIMER_SOUND` overrides) |
+| `python/test_skills.py` | Offline tests for the harness and the timer skills |
 | `python/say.py`, `python/say` | standalone "say anything" CLI (TTS testing) |
 | `python/probe_tapo.py` | diagnostic: Tapo auth + two-way-audio capability |
 | `python/test_pipeline.py` | offline pipeline test |
@@ -136,8 +145,13 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `PREROLL_S` / `MIN_CLIP_S` | `2.0` / `0.8` | pre-wake audio kept / min clip length |
 | `NO_SPEECH_ABORT_S` / `FIXED_CAPTURE_S` | `8.0` / `6.0` | abort on silence after wake / fallback capture length |
 | `TTS_ENABLED` | `1` | `0` disables spoken output |
-| `TTS_TARGET` | `pc` | `pc` \| `camera` \| `both` |
+| `TTS_TARGET` | `pc` | `pc` \| `camera` \| `both` — output for voice replies **and** the timer ringtone |
 | `TTS_VOICE` | *(auto)* | `it`, `en`, or a full voice id like `it_IT-paola-medium` |
+| `TIMERS_ENABLED` | `1` | `0` disables the skills system (no skills registered, model keeps the "I can't do that" honesty) |
+| `TIMERS_MAX` | `8` | Max concurrent timers (1 s – 24 h each) |
+| `TIMER_SOUND` | *(auto)* | Ringtone path for timer expiry; auto = first audio file in `python/ringtones/`, fallback = spoken announcement |
+| `TIMER_RING_MAX_S` | `600` | Hard cap on ringtone duration — a forgotten ring stops itself after this many seconds (`0` = no cap) |
+| `HAND_STOP_HOLD_S` | `0.4` | How long a thumbs-up must be held (while ringing) to stop the ringtone |
 | `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
 | `CAMERA_PASS` | — | Camera password; `probe_tapo.py`, and fallback cloud password for talkback |
 | `TAPO_PASS` / `TAPO_PASS_CLOUD` | — | Talk playback (`TTS_TARGET=camera`): camera local account password and TP-Link cloud password (same values as `python/example.py`) |
@@ -176,6 +190,69 @@ The file is git-ignored (like `.env`); unknown keys are ignored. Every request
 logs its decision, e.g. `[llm] thinking: on (auto: complex request)`. Note
 that thinking is deeper *reasoning* within the model's knowledge — it is not
 web research.
+
+## Skills (harness)
+
+The LLM can *act* through registered **skills** (`python/skills.py`). The
+whole registry is rendered into the system prompt automatically, so the model
+always knows what it can do. When it decides an action is needed, it emits one
+invocation line in its reply:
+
+```
+SKILL: {"name": "timer_set", "args": {"seconds": 600, "label": "pasta"}}
+```
+
+The assistant parses it, runs the skill, and speaks the **skill's result**
+(Italian, no emoji) instead of the raw reply. The model may add one short
+sentence before the line ("Subito, lo imposto."), but the prompt forbids it
+from predicting or simulating skill results — what you hear always comes from
+a real execution. `TOOL:` is accepted as an alias, and fenced JSON blocks,
+bare `{"skill": …}` objects, and leaked native tool-call blocks
+(`<function=name>…</function>`) are parsed as fallbacks.
+
+### Built-in skills
+
+| Skill | Args | What it does |
+| --- | --- | --- |
+| `timer_set` | `seconds` or `minutes`, optional `label` | Sets a timer (1 s – 24 h); on expiry a ringtone plays, routed per `TTS_TARGET` like the voice |
+| `timer_list` | — | Lists active timers by name with remaining time |
+| `timer_cancel` | `label` (optional) | Cancels one timer by its label; omit it only when exactly one timer is active |
+
+Timers live in the assistant process (lost on restart), are capped by
+`TIMERS_MAX` (default 8), and the worker polls for expiry every ~250 ms even
+while idle — the ringtone never waits for a wake word. Timers are identified
+by **label**, never by an internal number (the ids count up forever and mean
+nothing): no spoken text carries one. On expiry the first audio file in
+`python/ringtones/` (or `TIMER_SOUND`) plays **on the speakers `TTS_TARGET`
+enables**, in background threads so a long file never blocks the worker: on
+the PC via `pw-play`/`paplay`/`ffplay`, on the camera by streaming the file
+straight through pytapo's Talk session (`python/tts.py`, `play_camera_file` —
+no PCM round-trip); `both` rings simultaneously. If no ringtone file is
+found the assistant falls back to announcing "Timer pasta scaduto" through
+the normal TTS path.
+
+A ringing timer is **stoppable**: hold a steady thumbs-up toward the camera
+(`HAND_STOP_HOLD_S`, default 0.4 s) and the ring cuts out on every speaker,
+with a spoken "Va bene, ho fermato il suono." as confirmation. On the PC the
+player subprocess is terminated; on the camera the Talk stream task is
+cancelled (pytapo's documented stop path, which also releases the speaker).
+As a backstop, `TIMER_RING_MAX_S` (default 600, `0` = off) stops a ring that
+nobody heard about automatically.
+
+### Adding a skill
+
+1. Create a module (e.g. `python/lights.py`) with a handler that returns
+   `skills.SkillResult(text=…, ok=…)` and call `skills.register(skills.Skill(…))`
+   at import time — `python/timers.py` is the complete example.
+2. Import it from `main.py` next to `import timers`.
+3. Done: the skill shows up in the prompt on the next request.
+
+Conventions: arg types are `int` / `float` / `str` / `bool` and are coerced
+leniently (the string `"1"` for an int id is fine); the `description` is what
+tells the model *when* to use the skill, so write it for the model; one
+invocation per turn; on failure return `SkillResult(ok=False)` with an honest
+message — the model will relay it verbatim. `TIMERS_ENABLED=0` switches the
+whole skill system off. Unit tests: `python/.venv/bin/python test_skills.py`.
 
 ## Run
 

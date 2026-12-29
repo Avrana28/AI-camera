@@ -334,20 +334,25 @@ class PiperTTS:
         print(f"[warn] sounddevice playback failed ({last_exc})")
         return False
 
-    def play_camera(self, pcm: np.ndarray, sr: int) -> bool:
-        """Play PCM through the camera speaker via pytapo Talk.
+    def _stream_media_to_camera(self, media_path: str,
+                                register_cancel=None) -> bool:
+        """Stream an existing media file to the camera speaker via pytapo Talk.
 
-        Writes the PCM to a temporary MP3 and lets pytapo's ``Talk.play``
-        decode it to 8 kHz G.711 A-law and stream it at the correct rate
-        (with a short lead-in so the speaker warms up before the audio).
-        Credentials come from the environment, like ``example.py``:
-        ``CAMERA_IP`` (required), ``TAPO_PASS`` (camera account password)
-        and ``TAPO_PASS_CLOUD`` (TP-Link cloud password; falls back to
-        ``CAMERA_PASS``). ``CAMERA_USER`` is optional and defaults to
+        Talk decodes anything ffmpeg can read to 8 kHz G.711 A-law and streams
+        it at the correct rate (with a short lead-in so the speaker warms up
+        before the audio).  Credentials come from the environment, like
+        ``example.py``: ``CAMERA_IP`` (required), ``TAPO_PASS`` (camera account
+        password) and ``TAPO_PASS_CLOUD`` (TP-Link cloud password; falls back
+        to ``CAMERA_PASS``).  ``CAMERA_USER`` is optional and defaults to
         ``admin``; ``CAMERA_LEAD_IN_S`` (default 1.0) tunes the warm-up.
+        Blocking until the stream finishes — raise-on-failure is left to the
+        callers, which decide how to report.
+
+        ``register_cancel`` is an optional callable invoked once the stream is
+        live: it receives a zero-arg function that aborts playback from any
+        thread (cancelling the task stops FFmpeg and releases the speaker —
+        Talk's documented stop path).  Returns False when cancelled early.
         """
-        if pcm.size == 0:
-            return False
         host = os.environ.get("CAMERA_IP", "").strip()
         user = os.environ.get("CAMERA_USER", "").strip() or "admin"
         password = os.environ.get("TAPO_PASS", "").strip()
@@ -364,7 +369,50 @@ class PiperTTS:
         except ImportError as exc:  # pragma: no cover
             print(f"[tts] pytapo not available for camera playback: {exc}")
             return False
+        lead_in = float(os.environ.get("CAMERA_LEAD_IN_S", "1.0"))
 
+        # Build the Tapo client *before* entering the event loop. Its
+        # constructor issues synchronous control calls that run through
+        # pytapo's own internal loop (run_until_complete), which cannot run
+        # while another loop is active in this thread. Talk.getMediaSession
+        # is fine because pytapo dispatches it via asyncio.to_thread.
+        tapo = _get_tapo(host, user, password, cloud_pass)
+
+        async def _run() -> None:
+            async with Talk(tapo) as talk:
+                await talk.play(media_path, lead_in_seconds=lead_in)
+
+        # Manual loop (instead of asyncio.run) so the task stays cancellable
+        # from another thread via register_cancel.
+        loop = asyncio.new_event_loop()
+        try:
+            task = loop.create_task(_run())
+            if register_cancel is not None:
+                def _cancel() -> None:
+                    try:
+                        if not task.done():
+                            loop.call_soon_threadsafe(task.cancel)
+                    except RuntimeError:
+                        pass  # loop already closed — playback is over anyway
+                register_cancel(_cancel)
+            try:
+                loop.run_until_complete(task)
+            except asyncio.CancelledError:
+                print("[tts] camera stream stopped early")
+                return False
+        finally:
+            loop.close()
+        print("[tts] played on camera speaker")
+        return True
+
+    def play_camera(self, pcm: np.ndarray, sr: int) -> bool:
+        """Play PCM through the camera speaker via pytapo Talk.
+
+        Writes the PCM to a temporary MP3 and lets ``Talk.play`` decode it
+        (see ``_stream_media_to_camera`` for the credential/stream details).
+        """
+        if pcm.size == 0:
+            return False
         tmpdir = tempfile.mkdtemp(prefix="tapo_tts_")
         wav_path = os.path.join(tmpdir, "tts.wav")
         mp3_path = os.path.join(tmpdir, "tts.mp3")
@@ -384,27 +432,33 @@ class PiperTTS:
                 err = conv.stderr.decode(errors="replace")[:200]
                 print(f"[warn] WAV->MP3 conversion failed: {err}")
                 return False
-            lead_in = float(os.environ.get("CAMERA_LEAD_IN_S", "1.0"))
-
-            # Build the Tapo client *before* entering the event loop. Its
-            # constructor issues synchronous control calls that run through
-            # pytapo's own internal loop (run_until_complete), which cannot run
-            # while another loop is active in this thread. Talk.getMediaSession
-            # is fine because pytapo dispatches it via asyncio.to_thread.
-            tapo = _get_tapo(host, user, password, cloud_pass)
-
-            async def _run() -> None:
-                async with Talk(tapo) as talk:
-                    await talk.play(mp3_path, lead_in_seconds=lead_in)
-
-            asyncio.run(_run())
-            print("[tts] played on camera speaker")
-            return True
-        except Exception as exc:  # noqa: BLE001
-            print(f"[warn] camera playback failed: {exc}")
-            return False
+            # 2) Stream the temp MP3 to the camera speaker.
+            try:
+                return self._stream_media_to_camera(mp3_path)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[warn] camera playback failed: {exc}")
+                return False
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def play_camera_file(self, path: str, register_cancel=None) -> bool:
+        """Play an existing media file (MP3/WAV/...) on the camera speaker.
+
+        pytapo's Talk decodes anything ffmpeg can read down to 8 kHz G.711
+        A-law, so a pre-recorded file (e.g. a timer ringtone) goes straight
+        through — no PCM synthesis round-trip.  Blocking until the stream
+        finishes; run it in a background thread for long files.
+        ``register_cancel`` works as in ``_stream_media_to_camera`` — it lets
+        the caller abort the stream early (timer ringtone stop).
+        """
+        if not path or not os.path.isfile(path):
+            print(f"[tts] camera media file not found: {path}")
+            return False
+        try:
+            return self._stream_media_to_camera(path, register_cancel=register_cancel)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] camera file playback failed: {exc}")
+            return False
 
     # ----------------------------------------------------- camera (A-law)
     def to_alaw_8k(self, pcm: np.ndarray, sr: int) -> bytes:

@@ -1,0 +1,689 @@
+# PLAN — Voice assistant working doc
+
+**Branch:** `timers` (base `c20f245` = main). The earlier `transcription-fix`
+work (§§1–10) was merged into main by the user.
+**Current goal (§11):** real timers + a generic skills harness so the LLM
+knows what it can do.
+
+**Uncommitted right now** (verified, compile-checked — commit pending user OK):
+`M python/main.py`, `M README.md`, `?? python/skills.py`, `?? python/timers.py`,
+`?? python/test_skills.py`, `?? PLAN.md` (this file — working doc, intentionally
+untracked).
+
+---
+
+## Diagnosis (confirmed)
+
+| # | Symptom | Cause | Evidence |
+|---|---------|-------|----------|
+| 1 | Wrong language | Auto-detect on short, noisy mic clips; no language pinned, no bias | Reproduced on self-test clip: legacy `base`+auto guessed **`nn`** (Norwegian, p=0.66) and output **empty text**; new `small`+`it`+prompt forces `it` (p=1.00) |
+| 2 | ~2/3 of words | `beam_size=1` greedy decoding + weak `base` model for Italian | Code read; faster-whisper 1.2.1 API verified |
+| 3 | Possible truncation | `MAX_CLIP_S=20` hard-coded; `SILENCE_END_S=5` cuts on mid-sentence pauses | Code read; now env-configurable, cap 30 s |
+| 4 | Fidelity ceiling | **Camera audio is `pcm_alaw` @ 8 kHz mono, 64 kbps** (telephony quality). Resampling to 16 kHz adds no information | ffprobe on stream1 with RTSP creds — verified. Hardware limit, not fixable in code. **BUT codec-degradation test (2026-12-29): clean phrase pushed through 16k→8k-A-law→16k still scores 100% word recall on both configs** — the codec alone does not cause word misses. The user's misses must come from mic distance/noise/reverb (what the real-voice clips will measure), not the codec |
+
+Audio path itself is sound: C demuxer (`src/rtsp_demuxer.c`) decodes into a
+5 s ring buffer (16 kHz mono S16); ring only overflows if the main loop stalls
+>5 s (MediaPipe stalls ~100 ms) → no systematic drops.
+
+## Changes applied (all done)
+
+### 1. `python/main.py` — STT quality
+- `WHISPER_MODEL` default `base` → **`small`** (round 14), then → **`medium`**
+  (round 24 — see §10; env override kept).
+- New `WHISPER_LANGUAGE` (default **`it`**; `auto`/`detect`/`none`/empty =
+  auto-detect) → passed as `language=`. Kills misdetection for the common case.
+- New `WHISPER_BEAM` (default **5**) → `beam_size=`.
+- New `WHISPER_INITIAL_PROMPT` = `"Ciao! Come posso aiutarti oggi?"`, passed
+  only when language == `it` (biases vocabulary/punctuation).
+- New `WHISPER_VAD_FILTER` (default **on**) → `vad_filter=`: silero VAD inside
+  faster-whisper strips silence. Found via degradation test (2026-12-29):
+  without it, a 2 s silent clip hallucinated *"Sottotitoli a cura di QTSS"*
+  (classic whisper subtitle hallucination) and the worker would send that
+  garbage to the LLM. With it: silence → empty text; all real clips (clean,
+  codec-degraded, 5 dB noise, reverb) keep 100% recall; a 0.86 s short command
+  ("che ore sono") transcribes intact. Verified on production `WhisperSTT`.
+  **Round-19 fix**: the truthy set was `("1","true","yes")`, but the README env
+  table shows the default as `on` — so `WHISPER_VAD_FILTER=on` silently *disabled*
+  VAD (re-introducing the hallucination). Added `"on"` to the truthy tuple;
+  verified `1/true/yes/on`→True and `0/false/no/off/garbage`→False.
+- `transcribe()` also sets `condition_on_previous_text=False`; keeps
+  `compute_type=int8`.
+
+### 2. `python/main.py` — capture knobs (env-configurable, defaults unchanged
+except `MAX_CLIP_S` 20 → **30**)
+`PREROLL_S` (2.0), `SILENCE_END_S` (5.0), `MAX_CLIP_S` (30.0), `MIN_CLIP_S`
+(0.8), `NO_SPEECH_ABORT_S` (8.0), `FIXED_CAPTURE_S` (6.0).
+
+### 3. Tooling
+- `python/test_pipeline.py`: new `--save-wav PATH` — dumps the recorded camera
+  audio (16 kHz mono int16) to a WAV for offline tests. Verified working.
+- `python/ab_transcribe.py` (new): loads a 16 kHz WAV, runs **LEGACY**
+  (`base`, beam 1, auto lang, no prompt) vs **NEW** (`small`, beam 5, `it`,
+  prompt), prints detected lang+prob, decode time, and text for each.
+  Optional `--expect "phrase said"` scores **word recall** per config
+  (accent-folded: `è`==`e`, punctuation ignored) — use it when scoring the
+  user's recorded lines. Usage:
+  `.venv/bin/python ab_transcribe.py clip.wav --expect "metti un timer..."`.
+  Verified working (recall 100% on clean phrase after accent fold).
+- `python/record_clip.sh` (new): one-command recorder — `./record_clip.sh NAME
+  [SECONDS]` builds the RTSP URL from `.env` (nothing typed/printed) and saves
+  `.scratch/NAME.wav` via `test_pipeline.py --save-wav`. Smoke-tested.
+- `python/score_clips.py` (new): batch A/B scorer — reads a manifest of
+  `name|expected phrase` lines, runs both configs over every `.scratch/NAME.wav`,
+  prints a summary table (lang, word recall, decode time) + mean recall.
+  Verified on existing clips (100% on clean phrase, missing clips skipped).
+  **Round-16 fix**: its NEW config now passes `vad_filter=True` to match
+  production `main.py` and `ab_transcribe.py` (it had been omitting vad, so the
+  batch scorer under-tested the real config on clips with pauses/silence).
+  Re-verified: clean phrase 100%, silence clip → empty (decode 0.0 s).
+
+### 4. Docs
+- `README.md`: capture bullet (30 s cap, `MAX_CLIP_S`), STT bullet (`small`,
+  forced Italian, beam search), dependency line, env table (new rows:
+  `WHISPER_LANGUAGE`, `WHISPER_BEAM`, `SILENCE_END_S`, `MAX_CLIP_S`,
+  `PREROLL_S`/`MIN_CLIP_S`, `NO_SPEECH_ABORT_S`/`FIXED_CAPTURE_S`,
+  `WHISPER_VAD_FILTER`; `WHISPER_MODEL` default → `small`).
+- `README.md` (round 15): new **"Testing transcription quality"** section —
+  self-serve workflow for the user (`record_clip.sh NAME [SECONDS]` →
+  `ab_transcribe.py --expect` / `score_clips.py manifest`), so they can score
+  real-voice clips without asking. Also fixed a stale "up to 20 s" capture
+  line → 30 s (matches `MAX_CLIP_S` default).
+
+### 5. Credential redaction (safety)
+- `main.py`: new `_redact_url()` — the "Connected:" log and connect-error
+  message now print `rtsp://***:***@host:554/stream1` instead of the real
+  user:pass.
+- `test_pipeline.py`: same redaction on the `FAIL: connect:` message.
+
+### 6. Honest-capability system prompt (2026-12-29)
+- Live LLM smoke test (one request to the LIVE :8080 server) exposed a real
+  problem: asked to set a pasta timer, the model replied *"Timer impostato:
+  dieci minuti per la pasta. Ti avviso quando scade."* — a **false
+  confirmation**; no timer/device action exists in this codebase.
+- `ASSISTANT_SYSTEM_PROMPT` now states the assistant can chat/answer but
+  **cannot** control devices or set real timers, and must never claim actions
+  it cannot perform. Re-tested: honest reply (*"Purtroppo non posso impostare
+  timer…"*) with a suggestion to use the phone. Verified.
+- **Feature gap (needs user decision):** actual timer execution (intent →
+  schedule → speak announcement at expiry via Piper/Talk) is NOT implemented.
+  User mentioned wanting the assistant to handle "timers and things" — if
+  they want real timers, this is the next feature to build.
+  **User decision (2026-12-29): not yet** — asked for a timer three times in
+  the live test; the honest-capability prompt correctly declines each time.
+  Revisit when they want it.
+- **Timer feature design sketch** (⚠️ **superseded by §11** — built as an
+  LLM-NLU skills harness instead of regex parsing; kept for history):
+  1. After transcription, `timer_parse(text)` regex/keyword match (it+en):
+     "timer", "ricorda/ricordami", "avvisami", "fra X minut/i/ore",
+     "X minuti".
+  2. On match: schedule via a small scheduler thread (heapq of
+     (deadline, message)); support multiple concurrent timers.
+  3. On expiry: `tts.speak("Il timer di X minuti è scaduto",
+     target=TTS_TARGET)` (camera speaker or PC per existing config).
+  4. Update `ASSISTANT_SYSTEM_PROMPT`: assistant CAN set timers (system
+     executes them) — keeps confirmations honest.
+  5. Limits: timers live in the main.py process only (lost on restart); cap
+     at ~8; optional: persist to JSON + re-arm on startup.
+  6. Gate behind `TIMERS_ENABLED=1` env flag (default off) until user
+     confirms.
+
+### 7. Short-term conversation memory (2026-12-29, round 21)
+- Gap found: `build_llm_request` sent only system prompt + current utterance —
+  fully stateless, so follow-ups ("Che ore sono?" → "E domattina?") lost
+  context. Not "Alexa-style".
+- Added bounded sliding-window memory in `_assistant_worker`: keeps the last
+  `LLM_HISTORY_TURNS` exchanges (2 messages each, default **3**) as
+  `user`/`assistant` history, passed between system prompt and the new user
+  turn. `LLM_HISTORY_TTL_S` (default **600**) clears memory after idle so
+  stale context doesn't leak into a later unrelated conversation.
+  `LLM_HISTORY_TURNS=0` → stateless (exact old behavior, verified).
+- History only appended on a **successful** non-dry-run reply; failed requests
+  leave memory untouched. Empty transcripts still skipped (nothing appended).
+- **Verified live**: turn 1 "Mi chiamo Marco e il mio gatto si chiama Fuffi."
+  → turn 2 "Come mi chiamo e come si chiama il mio gatto?" → *"Ti chiami Marco
+  e il tuo gatto si chiama Fuffi. Me l'hai appena detto!"* — memory works
+  against the real LLM. Payload shape unit-checked (stateless & history).
+- README env table: two new rows (`LLM_HISTORY_TURNS`, `LLM_HISTORY_TTL_S`).
+
+### 8. LLM model detection, thinking policy, hot-swap config (round 22)
+- `_detect_llm_model()` now prefers a model the server reports as already
+  `loaded` (status.value) instead of blindly taking `data[0]`: requesting an
+  unloaded model can trigger a load that collides with the resident one on
+  VRAM-constrained machines (a Qwen3.8-27B auto-load previously crashed the
+  box; Qwen4-35B stays resident at ~23.6/24 GB). Logs `[llm] using model: …`.
+- Thinking policy: `LLM_ENABLE_THINKING` (`off` default / `on` / `auto`),
+  sent as `chat_template_kwargs={"enable_thinking": …}` (Qwen-style templates
+  honour it; others ignore it). `auto` thinks only for complex requests
+  (`_COMPLEX_REQUEST_RE`: "spiega/raccontami/why/how does…" style) or
+  utterances of ≥12 words; quick commands answer immediately. Every request
+  logs `[llm] thinking: on|off (reason)`.
+- `ask_llm()` handles empty replies: warns with `finish_reason` +
+  `reasoning_content` length (thinking ate the token budget) instead of
+  silently printing nothing.
+- `LLM_MAX_TOKENS` default 512 → **1024** (ceiling, not target — generation
+  stops at the model's natural end).
+- **Hot-swappable runtime config**: `python/assistant_config.json` (git-
+  ignored) overrides env defaults and is re-read on mtime change — edit it
+  *while the assistant runs*. Keys: `llm_enable_thinking`, `llm_max_tokens`,
+  `llm_history_turns`, `llm_history_ttl_s`, `tts_strip_markdown`. Typed
+  getters (`_cfg_int/_cfg_float/_cfg_bool`) fall back to env defaults on bad
+  values. `ConvHistory` trims on access (not deque maxlen) so turn-count
+  changes apply on the next utterance without a restart.
+- `_strip_markdown()` (+ `tts_strip_markdown`, default on): markdown removed
+  from the *spoken* text only (printed reply keeps formatting), so Piper
+  doesn't read out asterisks/backticks.
+
+### 9. TTS playback routing fix (round 23, user-confirmed)
+- **Regression**: after sounddevice-first playback landed, PC/headphone TTS
+  went silent. Root cause: PortAudio's ALSA backend opens the raw *hardware*
+  default device; the user's Bluetooth headphones live on a PipeWire sink —
+  audio played into the void, no error raised, so no fallback ever ran.
+- **Fix** (`tts.py` `play_pc`): order is now `pw-play`/`paplay` (PipeWire-
+  native, honours the real default sink incl. BT) → sounddevice with rate
+  negotiation (`_playback_rates`: device-native rate first, then common
+  rates; `_resample_linear` for the 22.05 kHz Piper voices) → ffplay last.
+  Old `_play_fallback` split into `_play_via_players(...) -> bool` and
+  `_play_via_sounddevice(...) -> bool`; players checked by exit code.
+- **Verified**: order-logic tests (`.scratch/test_tts_order.py`), real player
+  smoke test, and the user confirmed audio in the headphones.
+- **Camera TTS confirmed end-to-end** (user): mic → STT → LLM → camera
+  speaker via pytapo `Talk.play` (`[tts] played on camera speaker`). Network
+  streamed, so no sink-routing issue. Prereqs checked: pytapo import, .env
+  keys, camera reachable.
+- Emoji side-note: Piper synthesizes 😊 into real audio (~+1.6 s per emoji,
+  not silence) — ruled out as a cause. Optional cleanup: strip emoji from
+  spoken text.
+
+### 10. STT default → medium + latency readout (round 24, user-confirmed)
+- `WHISPER_MODEL` default `small` → **`medium`** (weights already present,
+  1.5 GB verified). Rationale: 22-clip benchmark medium **81%** vs small
+  **67%** overall word recall; user's live test: clean Italian transcripts
+  ("Puoi impostare un timer di 15 minuti?" verbatim), steady-state **stt
+  2.7–2.9 s** / **turnaround ~3.3 s** on CPU int8 — acceptable, no GPU
+  offload needed (parked: the RX 6700 box could host whisper via Vulkan/
+  ROCm later if latency ever matters).
+- First utterance after model load costs ~10 s (cold-start graph init);
+  subsequent ones ~2.8 s. User declined a warm-up pass.
+- Transcript line now reports STT latency separately:
+  `📝 Transcript (8.3s audio, stt 2.8s, lang=it): …`.
+- The `CUDAExecutionProvider not available` warning at startup is expected
+  (CPU int8 fallback; AMD GPU has no CUDA). Harmless.
+- README: `WHISPER_MODEL` default → `medium` (bullet, models section, env
+  table).
+
+### 11. Skills harness + real timers (round 25, branch `timers`)
+
+User directive (2026-12-29): make real timers work, and build a generic
+skills harness so the LLM knows what it can do. **This supersedes the §6
+regex sketch**: instead of parsing Italian transcriptions with regexes, the
+**LLM itself is the NLU layer** — more generic (any language/phrasing, no
+per-feature regex maintenance) and it converts spoken durations to numbers
+itself.
+
+**Design:**
+- `python/skills.py` — the harness: `Skill(name, description, args, handler)`
+  / `SkillResult(text, ok, data)` (`text` is what the user hears); thread-safe
+  registry; `render_prompt()` renders the registry into the system prompt as a
+  **static** section (no live state → preserves the llama.cpp KV-cache prefix);
+  `parse_skill_call()`; `validate_args()` (lenient coercion: `"1"`→int,
+  `"sì"`→bool, …); `execute()` never raises — unknown skill / bad args /
+  handler exception → honest `SkillResult(ok=False)` Italian text.
+- Protocol: the model emits **one** `SKILL: {"name": …, "args": {…}}` line
+  (own line; `TOOL:` alias; fenced-json, bare-object, and leaked-native-
+  tool-call `<function=name>…</function>` fallbacks; single quotes + trailing
+  commas tolerated). First match per turn only. The skill's `text` is spoken;
+  the model may add one short sentence before the line.
+- Prompt rules, iterated against observed live model failures: reply in the
+  user's language (Italian by default); **never write/predict/simulate skill
+  results**; **never claim success without a real skill call returning
+  success**; **never answer live state from memory — call the skill**; convert
+  spoken durations to numbers; never invent names/args; no skill for chat.
+- `python/timers.py` — reference skill module: `timer_set(seconds?/minutes?,
+  label?)`, `timer_list()`, `timer_cancel(id)`; heapq `TimerManager`; Italian
+  result texts, no emoji; 1 s – 24 h per timer, `TIMERS_MAX` concurrent (default
+  8); in-process only (lost on restart — same as the §6 sketch).
+- `main.py` wiring: `build_system_prompt()` = base prompt + skills section;
+  skill dispatch after `ask_llm` (speak `result.text`, store it in history);
+  worker loop polls `timers.poll_due()` every ~250 ms
+  (`clip_q.get(timeout=0.25)`) and announces expiry via `_announce()` through
+  the normal TTS path (`TTS_TARGET`; `speaking` event suppresses wake
+  re-trigger).
+- `TIMERS_ENABLED` default **ON** (user asked for working timers; `0` disables
+  the whole skill system → the model keeps the old honest "I can't do that").
+
+**Live-test iterations** (4-turn Italian script via the real `ask_llm` path,
+`.scratch/live_skill_test.py` — not committed):
+1. Model leaked native tool-call syntax (`<function=timer_list=…>`, Qwen
+   template) → added the `_TOOL_CALL_RE`/`_PARAM_RE` fallback parser.
+2. Model hallucinated timer state from history ("9 minuti e 43 secondi" —
+   fabricated, never called `timer_list`) → added the "never answer live state
+   from memory" rule.
+3. Model simulated a result inside its reply / claimed "Ho cancellato" without
+   calling anything → added the anti-fabrication rules above; sharpened the
+   `timer_cancel` description ("call THIS directly … do not just list").
+4. Final run: **ALL TURNS OK** — correct skills, correct args (string `"1"`
+   coerced to int; id inferred from history), Italian, honest results. The
+   tool-call leak recurs in ~2 of 3 runs; the fallback catches it silently
+   (known limitation; long-term alternative — switch the template to tools —
+   parked).
+
+**Verification:** `python/test_skills.py` — **38 checks, all pass** (parse
+variants incl. 3 tool-call forms + junk rejection, coercion, dispatch error
+paths, `TimerManager` with a real 1.1 s expiry + cap + cancel,
+`fmt_duration`, prompt rendering). Secret scan clean; `py_compile` OK on all
+touched files.
+
+**Files (commit pending user OK, branch `timers`):**
+
+| file | change |
+|------|--------|
+| `python/skills.py` | new: skills harness — registry, prompt rendering, invocation parser, validator, dispatcher |
+| `python/timers.py` | new: timer skills + heapq scheduler + Italian announcement texts |
+| `python/test_skills.py` | new: 38 offline checks |
+| `python/main.py` | skills prompt in the system prompt; skill dispatch after `ask_llm`; timer polling + `_announce()` in the worker; `TIMERS_ENABLED`/`TIMERS_MAX` env |
+| `README.md` | "Skills (harness)" section; env-table rows (`TIMERS_ENABLED`, `TIMERS_MAX`); Features + layout entries |
+
+Suggested commit message:
+```
+Voice assistant: skills harness + real timers
+
+- python/skills.py: generic skills harness — Skill/SkillResult, thread-safe
+  registry auto-rendered into the system prompt (static section, KV-cache
+  friendly), SKILL-line invocation protocol with lenient fallbacks (TOOL
+  alias, fenced JSON, bare objects, leaked native tool-call blocks), arg
+  coercion/validation, never-raising dispatcher with honest Italian failures.
+- python/timers.py: reference skill module — timer_set/timer_list/
+  timer_cancel, heapq scheduler, 1 s-24 h, TIMERS_MAX cap, in-process;
+  Italian spoken texts.
+- main.py: system prompt includes the rendered skill registry; replies with
+  a SKILL call execute the skill and speak its result (stored in history);
+  worker polls due timers every ~250 ms and announces expiry via TTS
+  (TTS_TARGET, speaking-event guarded). TIMERS_ENABLED (default on) gates
+  the whole skill system; TIMERS_MAX (default 8).
+- test_skills.py: 38 offline checks (parsing, coercion, dispatch, manager,
+  prompt) — all pass; live 4-turn Italian protocol test all-OK.
+- README: Skills section, env rows, Features/layout entries.
+```
+
+### 12. Timer ringtone + label-based timers (round 26, branch `timers`)
+
+User directive (2026-12-29): *"I put an mp3 file there to play at the end of
+the timer; other than that I wouldn't put a number in the timer tag since they
+do not reset after they end, they just count up."*
+
+Two changes, one rationale — the user never sees timer ids (they count up
+forever across sessions), so numbers in spoken text are noise:
+
+- **Ringtone on expiry** (`main.py`): `_resolve_ringtone()` — `TIMER_SOUND`
+  (explicit path, must be a file) wins, else the first audio file (sorted) in
+  `python/ringtones/` (`.mp3 .wav .ogg .flac`); `None` when neither exists.
+  `_play_ringtone()` runs the first working desktop player (`pw-play` →
+  `paplay` → `ffplay -nodisp -autoexit`, same order as `tts.play_pc` —
+  PipeWire/Pulse honours the real default sink incl. Bluetooth) in a
+  **daemon thread**: the sample MP3 is 58 s long and must never block the
+  worker's ~250 ms polling loop. Player failures are warned per-player, then
+  the next is tried. No ringtone file → fallback to the spoken
+  `announce_text` via the normal TTS path (`_announce`, unchanged).
+  Terminal line on expiry: `⏰ Timer 'pasta' scaduto (10 minuti) — 🔔 file.mp3`.
+- **No numbers, cancel by label** (`timers.py`): every spoken text drops
+  `#N` — set ("Timer pasta impostato: scade tra 10 minuti."), list
+  ("Timer attivi: pasta (tra 9 minuti)."), expiry fallback ("Timer pasta
+  scaduto — impostato 10 minuti fa."). `timer_cancel` switches from required
+  `id` to **optional `label`**: `cancel_label()` matches case-insensitively
+  (exact first, then substring either direction; most recent wins among
+  several), and on failure lists the active labels so the model can recover
+  in a follow-up turn. With no label: single active timer → cancel it;
+  several → ask which (ok=False, lists names); none → "Nessun timer attivo."
+  Internal `cancel(id)` kept for the single-active fallback and tests.
+  `render_prompt()` is fully dynamic, so the updated skill descriptions
+  (label, no visible numbers, ringtone on expiry) reach the prompt with no
+  `skills.py` change.
+- User's placeholder ringtone: `python/ringtones/file_example_MP3_1MG.mp3`
+  (1 MB, 58 s, 44.1 kHz VBR joint stereo) — committed as the default until
+  the user swaps in a real one (user's file, user's call).
+- Tests: `test_skills.py` updated for label semantics — cancel-by-label
+  cases (case-insensitive, substring/newest-wins, unknown → lists actives),
+  single-active fallback, and `#`-absence assertions on all spoken texts;
+  plus `test_ring_routing` (players monkeypatched, still offline): ring
+  follows `TTS_TARGET` pc/camera/both, camera-without-TTS declines honestly.
+  **52 checks, all pass.** `py_compile` OK on all files; resolver
+  smoke-tested (auto / bad override → None / empty → auto).
+- **Follow-up — ringtone routing** (user: *"the speaker for the ringtone is
+  not the camera, why?"*): the first pass scoped the ring to the PC because
+  the desktop players take a file while `play_camera` took PCM.  Now the
+  ringtone follows `TTS_TARGET` like the voice: `tts.play_camera_file(path)`
+  streams any ffmpeg-readable file straight to the camera speaker (pytapo
+  Talk decodes to 8 kHz A-law — no PCM round-trip), extracted from
+  `play_camera` as `_stream_media_to_camera()` (same credential/Talk/async
+  machinery, behaviour unchanged for the voice path); `main._ring_on_targets`
+  dispatches pc/camera/both — **both rings simultaneously** (an alert, not a
+  message: no reason to ring twice in sequence) — each target in its own
+  daemon thread.  `tts=None` (`TTS_ENABLED=0`) → camera target unavailable,
+  the spoken fallback stays silent too (honest, by design).  Terminal line
+  now shows the target: `🔔 file.mp3 [camera]`.
+- **Follow-up — ringtone stop** (user: *"And we need a way to stop it after I
+  hear it"* → chose a **thumbs-up via the existing hand detection** over
+  voice/keypress, and a **600 s cap**): a ring is now a stoppable session.
+  - `_RingSession` (`main.py`): one playback per speaker target, with a
+    `stopped` event and an abort callable attached once playback starts
+    (`attach_cancel` fires immediately if already stopped — race-safe).
+    Registry (`_new_ring_session`/`_end_ring_session`/`_ring_active`/
+    `_ring_stop_all`) tracks live rings; a `threading.Timer` cap
+    (`TIMER_RING_MAX_S`, default 600, `0` = off) auto-stops forgotten rings.
+  - PC route: `_play_ringtone` switches `subprocess.run` → `Popen` and
+    attaches `proc.terminate`; a stop is never mistaken for a player failure
+    that would fall through to the next player.
+  - Camera route: `tts._stream_media_to_camera`/`play_camera_file` accept
+    `register_cancel` — `asyncio.run` replaced by a manual loop so another
+    thread can `task.cancel()` the Talk stream; pytapo's documented stop path
+    (its `finally` terminates FFmpeg: terminate → 3 s → kill, speaker
+    released).  Cancelling early returns False and prints a neutral line —
+    the caller suppresses the "did not play" warning when `stopped` is set.
+  - Gesture: `_is_thumbs_up(hand)` classifies the 21 MediaPipe landmarks —
+    fist (each finger tip closer to the wrist than its PIP, rotation-
+    invariant) + thumb extended away from the palm (tip ≥ 0.7 × palm from
+    the middle MCP) + pointing up in image space.  The main loop gates on
+    `_ring_active()` (no accidental stops in normal use), requires a steady
+    hold (`HAND_STOP_HOLD_S`, default 0.4 s, filters passing movements),
+    then `_ring_stop_all()` + spoken confirmation
+    ("Va bene, ho fermato il suono.") via `_announce` in a daemon thread.
+  - Tests: `test_ring_stop` — stop-before-attach fires on attach, stop
+    without/failing cancel is safe, `_ring_stop_all` + registry lifecycle,
+    cap auto-stop (monkeypatched 0.3 s), and synthetic thumbs-up geometry
+    (up / open hand / folded thumb / thumbs-down / degenerate palm).
+    **65 checks, all pass.**
+
+**Files (commit pending user OK, branch `timers`):**
+
+| file | change |
+|------|--------|
+| `python/main.py` | ringtone resolution + background playback (`TIMER_SOUND`, `python/ringtones/`), `_ring_on_targets` dispatches pc/camera/both per `TTS_TARGET`, expiry prefers ringtone over spoken fallback; stoppable rings (`_RingSession` registry, `TIMER_RING_MAX_S` cap, Popen+terminate on PC) + thumbs-up gesture stop (`_is_thumbs_up`, `HAND_STOP_HOLD_S`); `shutil`/`subprocess`/`math`/`typing` imports |
+| `python/tts.py` | `_stream_media_to_camera()` extracted from `play_camera` (shared credential/Talk/async core); new `play_camera_file(path)` — pre-recorded file straight to the camera speaker; both accept `register_cancel` (manual event loop → cross-thread `task.cancel()` stops the Talk stream) |
+| `python/timers.py` | no `#N` in any spoken text; `cancel_label()`; `timer_cancel` arg `id`→optional `label` with single-active fallback; skill descriptions updated |
+| `python/test_skills.py` | label-based cancel tests + no-number assertions + ring routing tests + ring-stop tests (sessions, cap, gesture geometry) (65 checks) |
+| `python/ringtones/file_example_MP3_1MG.mp3` | user's placeholder ringtone (default until replaced) |
+| `README.md` | ringtone behaviour in Skills section + env rows `TIMER_SOUND`/`TTS_TARGET`/`TIMER_RING_MAX_S`/`HAND_STOP_HOLD_S` + layout row `python/ringtones/` |
+
+Suggested commit message (replaces the §11 draft — same branch, one commit):
+```
+Voice assistant: skills harness + real timers with ringtone expiry
+
+- python/skills.py: generic skills harness — Skill/SkillResult, thread-safe
+  registry auto-rendered into the system prompt (static section, KV-cache
+  friendly), SKILL-line invocation protocol with lenient fallbacks (TOOL
+  alias, fenced JSON, bare objects, leaked native tool-call blocks), arg
+  coercion/validation, never-raising dispatcher with honest Italian failures.
+- python/timers.py: reference skill module — timer_set/timer_list/
+  timer_cancel (cancel by label; ids stay internal — they count up forever
+  and never appear in spoken text), heapq scheduler, 1 s-24 h, TIMERS_MAX
+  cap, in-process; Italian spoken texts.
+- python/ringtones/: timer-expiry ringtone routed like the voice via
+  TTS_TARGET — pc: pw-play/paplay/ffplay; camera: the file is streamed
+  straight through pytapo Talk (no PCM round-trip); both: simultaneous.
+  Background threads so long files never block polling; TIMER_SOUND
+  overrides, spoken announcement is the no-file fallback.  Rings are
+  stoppable: a steady thumbs-up to the camera cancels them on every
+  speaker (Popen.terminate on PC, Talk task cancel on camera), and
+  TIMER_RING_MAX_S (default 600 s) stops forgotten rings automatically.
+- python/tts.py: play_camera_file() + _stream_media_to_camera() refactor
+  (shared credential/Talk/async core; voice path behaviour unchanged);
+  register_cancel hook lets the ringtone be stopped mid-stream.
+- main.py: system prompt includes the rendered skill registry; replies with
+  a SKILL call execute the skill and speak its result (stored in history);
+  worker polls due timers every ~250 ms and rings/plays on expiry.
+  TIMERS_ENABLED (default on) gates the whole skill system; TIMERS_MAX
+  (default 8); TIMER_SOUND optional.
+- test_skills.py: 65 offline checks (parsing, coercion, dispatch, manager,
+  label cancel, prompt, ring routing, ring stop) — all pass; live 4-turn
+  Italian protocol test all-OK.
+- README: Skills section, env rows, Features/layout entries.
+```
+
+## Verification done
+
+- [x] All touched files compile (`python -m py_compile`).
+- [x] Codec probe: `pcm_alaw`, 8000 Hz, 1 ch, 64 kbps on stream1.
+- [x] RTSP auth works: **`kernCamera` + `TAPO_PASS`** (URL-encoded).
+      `CAMERA_USER`/`CAMERA_PASS` give 401 on RTSP — do not use for RTSP.
+- [x] `small` weights present in `python/models/` (alongside `base`).
+- [x] `--save-wav` and `ab_transcribe.py` run end-to-end.
+- [x] Legacy failure mode reproduced (wrong language `nn`, empty text).
+- [x] Baseline on real camera-mic clip `st_talk.wav` (RMS 30, camera-speaker
+      self-test): LEGACY → `lang=nn` (p=0.66), **empty text**; NEW → `lang=it`
+      (p=1.00), still empty — RMS 30 is below any usable threshold, so this
+      clip confirms the language fix but cannot score words. User voice clips
+      at normal distance are required for word-level numbers.
+- [x] Startup smoke test (2026-12-29): `main.py` with new config connects,
+      loads wake-word (`hey_jarvis_v0.1`) + hands detectors, loads whisper
+      `small` ("Whisper model ready."), capture loop listens — no errors.
+      URL logs verified redacted (`rtsp://***:***@…`).
+- [x] **180 s stability run** (2026-12-29): `main.py` ran 3 minutes
+      continuous — zero errors/tracebacks, stayed listening throughout.
+      Re-run 90 s after the vad_filter change (2026-12-29): also clean —
+      connect, listening, "Whisper model ready.", zero errors.
+- [x] **`WHISPER_VAD_FILTER=0` opt-out verified**: env var correctly disables
+      the filter (hallucinated silence text returns), proving the switch works.
+- [x] **`WHISPER_LANGUAGE=auto` fallback verified**: with language=""
+      (auto-detect), production `WhisperSTT` still returns `lang=it` and the
+      verbatim text on clean audio — the opt-out escape hatch works.
+- [x] Capture-loop robustness review: `put_nowait` + `queue.Full` handling
+      (drops clip with warning when assistant busy), MIN_CLIP_S filter,
+      no-speech abort — sound, unchanged.
+- [x] **Codec-degradation test** (2026-12-29): clean phrase pushed through the
+      camera's actual chain (16 kHz → 8 kHz `pcm_alaw` → 16 kHz, ffmpeg) then
+      A/B'd → **100% word recall on BOTH configs**, `lang=it` p=1.00. The 8 kHz
+      codec alone does not cause word misses; real-voice mic distance/noise is
+      the remaining variable (user clips will quantify it).
+- [x] **Noise sweep** (2026-12-29): clean phrase mixed with white noise at
+      SNR 20/10/5/0 dB, batch-scored (`score_clips.py`):
+      | SNR | condition | NEW recall | LEGACY recall |
+      |-----|-----------|-----------|---------------|
+      | 20 dB | quiet room | 100% | 100% |
+      | 10 dB | noisy room | 100% | 100% |
+      | 5 dB | very noisy | 100% | 100% |
+      | 0 dB | extreme | 33% | 22–44%* |
+      *0 dB decodes are non-deterministic garbage (verified: two LEGACY runs on
+      the same clip give different text) — CPU int8 threading noise; not a
+      regression. Re-run 2026-12-29 with the final config (NEW incl.
+      vad_filter): envelope unchanged — 100% down to 5 dB.
+      NEW config holds 100% down to **5 dB SNR**; both configs degrade to garbage
+      at 0 dB (single-sample, not statistically meaningful). The user's
+      "2/3 of words" symptom maps to sub-5 dB conditions and/or legacy
+      language-detection collapse on marginal audio — real-voice clips will
+      show which. Clips kept: `.scratch/noisy_snr*.wav` + `noise_manifest.txt`.
+- [x] **Reverb test** (2026-12-29): clean phrase + moderate room reverb
+      (ffmpeg `aecho=0.8:0.7:60:0.4`) → **100% word recall on BOTH configs**,
+      `lang=it`. Reverb alone does not cause misses either. Robustness envelope
+      now: codec ✓, noise (≥5 dB SNR) ✓, reverb ✓ — only real-voice mic
+      distance/level remains untested (user clips).
+- [x] **Offline end-to-end worker test** (2026-12-29): ran the real
+      `_assistant_worker` function over a clean clip with the NEW config —
+      transcript `lang=it` verbatim, LLM request formatted correctly (system
+      prompt includes honest-capability clause), dry-run reply, no errors.
+      (Worker is an infinite loop by design, so the test harness timeout is
+      expected, not a failure.)
+- [x] **Live-LLM end-to-end acceptance test** (2026-12-29, round 17): full
+      chain against the **real** LLM (`Qwen4-35B-A3B-UD-IQ4_XS`, not dry-run)
+      with the final config. Fresh synthesized timer phrase
+      "imposta un timer di dieci minuti" → STT `lang=it` *"Imposta un timer di
+      10 minuti."* → live reply *"Purtroppo non riesco a impostare timer — non
+      ho questa funzione…"* → **honest-capability OK (no false timer claim)** →
+      TTS synthesized 8.0 s of reply audio. Confirms the whole assistant path
+      (transcribe → reason → honest answer → speak) works end to end.
+- [x] **Final comprehensive regression** (round 18): `score_clips.py` over all
+      16 kHz reference clips (manifest `.scratch/final_acceptance.txt`), NEW
+      config = production config incl. vad. Clean / codec-degraded / reverb /
+      noise 20/10/5 dB / short command all **100% word recall**; e2e_timer 83%
+      (only because whisper wrote "10" for spoken "dieci" — number normalization
+      the scorer doesn't fold, identical on both configs, not a word miss);
+      silence → empty (vad path). **Mean NEW recall 98%** on 8 scored clips.
+      Acceptance evidence complete pending real-user-voice clips.
+- [x] **Production-class STT verification** (2026-12-29): `WhisperSTT` (the
+      real class used by the pipeline, not the A/B harness) on clean known
+      audio (`.scratch/test_phrase_16k.wav`, synthesized
+      "questo e un test di trascrizione vocale in italiano") →
+      `lang=it`, text verbatim: *"Questo è un test di trascrizione vocale in
+      italiano."* — 0 words missed on clean audio. (Clean TTS audio is the
+      upper bound; real-voice mic A/B still pending.)
+- [x] **Live real-voice acceptance** (2026-12-29, round 24, user present,
+      camera TTS + medium): full chain wake → capture → STT → live LLM →
+      camera speaker, 4 utterances. "Puoi impostare un timer di 15 minuti?"
+      and "Che tempo fa oggi?" transcribed **verbatim**; the timer command
+      was clean (vs legacy `passantimer` garble). stt 2.7–2.9 s steady
+      (10.0 s first call = cold-start graph init; warm-up declined),
+      turnaround ~3.3 s. TTS confirmed on both headphones (after the routing
+      fix) and the camera speaker. Wake scores 0.62–0.95.
+- Self-test clips in `python/.scratch/` (gitignored): `st_talk.wav` (camera
+  Talk self-test, weak), `test_phrase.wav` (synthesized phrase).
+
+## Remaining work (how to resume)
+
+### 1. Word-level A/B with the user's real voice  (superseded by the live test, round 24 — clip scoring remains optional tuning)
+Self-tests were weak: the camera's own speaker→mic path records very quietly
+(RMS ~30–68), and the PC's audio output goes to **BT headphones**, so PC
+playback is not heard by the camera. User offered to record voice lines.
+
+**To capture a clip (user speaks Italian at the camera during recording):**
+```bash
+cd python
+./record_clip.sh timer1 12    # -> .scratch/timer1.wav, 12 s window
+```
+Repeat per line/phrase (one clip per phrase is easiest to score). Then A/B
+with the phrase you actually said, so each config gets a word-recall score:
+```bash
+.venv/bin/python ab_transcribe.py .scratch/timer1.wav \
+  --expect "metti un timer di dieci minuti per la pasta"
+```
+Compare LEGACY vs NEW `lang`, text, and word-recall %. Accent-folded
+(`è`==`e`), punctuation ignored.
+
+**Suggested lines to record** (natural assistant commands, one clip each —
+mix timers, device requests, and free-form questions):
+| clip name | phrase to say |
+|-----------|---------------|
+| `timer_pasta` | "metti un timer di dieci minuti per la pasta" |
+| `timer_ora` | "imposta un timer per le sei di sera" |
+| `timer_cinque` | "ricordami tra cinque minuti di girare la carne" |
+| `luce` | "accendi la luce in soggiorno" |
+| `domanda_ora` | "che ore sono" |
+| `domanda_meteo` | "che tempo fa oggi" |
+| `libero` | any free-form question you would actually ask |
+
+**Batch scoring** (once several clips exist): write a manifest of
+`name|phrase` lines, then one command scores them all:
+```bash
+cd python
+printf '%s\n' \
+  'timer_pasta|metti un timer di dieci minuti per la pasta' \
+  'timer_ora|imposta un timer per le sei di sera' > .scratch/manifest.txt
+.venv/bin/python score_clips.py .scratch/manifest.txt
+```
+
+### 2. Live end-to-end dry run  (done for real, round 24 — see Verification)
+```bash
+cd python
+set -a && . ./.env && set +a
+RTSP_URL="rtsp://kernCamera:$(python3 -c 'import os,urllib.parse;print(urllib.parse.quote(os.environ["TAPO_PASS"],safe=""))')@${CAMERA_IP}:554/stream1"
+LLM_DRY_RUN=1 TTS_TARGET=camera RTSP_URL="$RTSP_URL" \
+  LLM_MODEL=Qwen4-35B-A3B-UD-IQ4_XS .venv/bin/python main.py
+```
+Say the wake word + a command; check transcript accuracy and turnaround.
+(`LLM_DRY_RUN=1` keeps it offline; llama-server on :8080 stays untouched.)
+**Done 2026-12-29 for real** (not dry-run): `TTS_TARGET=camera
+./run_assistant.sh` — 4 utterances, clean transcripts, ~3.3 s turnaround,
+camera TTS confirmed.
+
+### 3. Optional tuning if word misses persist
+- ~~`WHISPER_MODEL=medium`~~ — now the **default** (round 24, §10).
+- Raise `SILENCE_END_S` if mid-sentence pauses still cut clips.
+- VAD threshold / `MIN_CLIP_S` if short commands are dropped.
+
+### 4. Commit (needs explicit user OK)  — done 2026-12-29, superseded by §12
+*(The transcription-fix commit below landed as `c20f245` on main; the timers
+work was approved and committed separately on branch `timers` — see §12.)*
+Pre-commit checks done (2026-12-29):
+- [x] **Credential-leak scan** (round 21): all pending files checked against
+      every `.env` secret value (plain + URL-encoded) — clean. One hit was a
+      false positive (`CAMERA_USER` = generic default `admin`, already
+      documented). **Re-run the scan over the final file list before the
+      actual commit** (round 24 added `tts.py`, `run_assistant.sh`, PLAN.md).
+- [x] `py_compile` on all Python files; `bash -n` on the `.sh` scripts — OK.
+- [x] Redaction verified at every URL print site (`main.py` connect/error,
+      `test_pipeline.py` connect failure).
+
+On approval, stage on `transcription-fix` and
+**do not push without asking.** Files:
+
+| file | change |
+|------|--------|
+| `python/main.py` | STT: `medium` default, forced Italian, beam 5, initial prompt, vad filter; env-configurable capture timings; STT-latency readout; `_redact_url()`; honest-capability system prompt; conversation memory (`LLM_HISTORY_TURNS`/`LLM_HISTORY_TTL_S`); thinking policy (`LLM_ENABLE_THINKING`); hot-swappable `assistant_config.json`; markdown strip for TTS; empty-reply diagnostic |
+| `python/tts.py` | `play_pc` reorder: pw-play/paplay → sounddevice (rate negotiation) → ffplay — fixes silent BT-headphone playback; `_play_via_players`/`_play_via_sounddevice` return bool |
+| `python/test_pipeline.py` | `--save-wav`; credential redaction on connect failure |
+| `python/ab_transcribe.py` | new: A/B harness + `--expect` word-recall scoring |
+| `python/score_clips.py` | new: batch manifest scorer + summary table |
+| `python/record_clip.sh` | new: one-command clip recorder (creds from `.env`) |
+| `python/run_assistant.sh` | new: launcher — builds RTSP URL from `.env`, never prints creds |
+| `README.md` | capture/STT/thinking/hot-swap/TTS docs; env table rows; "Testing transcription quality" section; `WHISPER_MODEL` default → `medium` |
+| `.gitignore` | ignore `python/assistant_config.json` + root `.scratch/` |
+| `PLAN.md` | this working doc (commit or delete — user's call) |
+
+Suggested single commit message:
+```
+Voice assistant: medium Whisper STT, TTS routing fix, thinking policy, hot-swap config
+
+- WhisperSTT: default model base->medium (22-clip bench: 81% vs 67% word
+  recall; live test: clean Italian transcripts, stt ~2.8 s steady / turnaround
+  ~3.3 s on CPU int8); transcript line reports stt latency separately.
+  Forced Italian (WHISPER_LANGUAGE), beam 5, Italian initial prompt, silero
+  vad_filter; capture timings env-configurable (PREROLL_S/SILENCE_END_S/
+  MAX_CLIP_S 20->30/MIN_CLIP_S/NO_SPEECH_ABORT_S/FIXED_CAPTURE_S).
+- LLM: model detection prefers the already-loaded model (avoids colliding
+  loads on VRAM-constrained machines); thinking policy (LLM_ENABLE_THINKING
+  off/on/auto) via chat_template_kwargs, logged each turn; hot-swappable
+  assistant_config.json (thinking, max_tokens, history turns/TTL, markdown
+  strip) re-read on mtime change, no restart; conversation memory
+  (LLM_HISTORY_TURNS/TTL_S); honest-capability system prompt; empty-reply
+  diagnostic; LLM_MAX_TOKENS 512->1024.
+- TTS: play_pc reorder pw-play/paplay -> sounddevice (rate negotiation) ->
+  ffplay — fixes silent playback when the ALSA default device is not the
+  real output (Bluetooth headphones); markdown stripped from spoken text
+  (tts_strip_markdown); camera-speaker playback confirmed end-to-end.
+- Safety/tooling: RTSP credential redaction in all logs (_redact_url);
+  run_assistant.sh launcher (creds from .env, nothing printed);
+  ab_transcribe.py / score_clips.py / record_clip.sh / test_pipeline.py
+  --save-wav for STT clip scoring.
+- README: env table, hot-swap config, testing section; WHISPER_MODEL
+  default -> medium. .gitignore: assistant_config.json + .scratch/.
+```
+
+## Constraints & gotchas
+- **Never print** `CAMERA_PASS` / `TAPO_PASS` / RTSP URLs with credentials
+  (build them from `.env` as above; redact in any output).
+- Do **not** restart the LIVE llama-server on :8080.
+- `FastRTSP` needs an explicit `.start()` before `get_audio()` (ad-hoc scripts
+  must call it; `test_pipeline.py` already does).
+- Camera Talk playback works, but speaker→mic audio is weak — don't rely on
+  Talk-based self-tests for word-level checks.
+- `python/example.py` is the user's Talk reference — leave as-is.
+- No commits/pushes without explicit user confirmation.
+
+## Status
+- [x] Diagnosis (code read, API verified, failure mode reproduced)
+- [x] Code changes (`main.py`, `tts.py`, `test_pipeline.py`, tooling scripts, README)
+- [x] `medium` model downloaded (1.5 GB verified) + live-tested as default
+- [x] Codec check (ffprobe): pcm_alaw 8 kHz mono
+- [x] A/B harness built + smoke-run (language fix confirmed)
+- [x] **Live real-voice test** (user present, round 24): clean transcripts,
+      ~3.3 s turnaround, camera + headphone TTS confirmed (§Verification)
+- [ ] Word-level A/B on scored clips (optional tuning — superseded by live test)
+- [x] **Skills harness + real timers** (round 25, §11): implemented, 38 unit
+      checks pass, live 4-turn Italian protocol test all-OK — commit pending
+- [x] **Ringtone expiry + label-based timers** (round 26, §12): ringtone
+      routed per `TTS_TARGET` (PC players / camera Talk, background threads),
+      `#N` removed from all spoken text, `timer_cancel` by label
+- [x] **Ringtone stop** (round 26 follow-up, §12): thumbs-up gesture stop
+      (gated on ring-active, hold time) + `TIMER_RING_MAX_S` cap + camera
+      Talk task-cancel — 65 checks pass; user live-test pending
+- [x] **Commit** (user approval 2026-12-29: "the timer skill is done you can
+      commit and push") — branch `timers`, incl. the placeholder ringtone as
+      the default (user's file, user's call — swap when a real one exists)
