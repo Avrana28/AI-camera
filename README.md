@@ -46,6 +46,12 @@ text-to-speech all run on the local machine.
 - **Hand detection** — MediaPipe hand landmarker prints `✋ Hands detected`
   (a side channel usable for gestures). A steady **thumbs-up** while a timer
   ringtone is playing stops it on every speaker.
+- **Camera vision** — a background monitor samples the RTSP frames every ~2 s
+  and asks a vision-language model on the LAN (e.g. Qwen2.5-VL on your GPU
+  server) for a one-sentence scene summary. The summary reaches the assistant's
+  LLM context **only after the wake word** and only while fresh (≤30 s) — the
+  room is never sent to the text LLM on its own, and a cheap motion gate skips
+  the VLM while nothing changes. See [Camera vision](#camera-vision).
 
 ## Repository layout
 
@@ -59,8 +65,10 @@ text-to-speech all run on the local machine.
 | `python/timers.py` | Timer & alarm skills (`timer_set` / `alarm_set` / `timer_list` / `timer_cancel`) + in-process scheduler |
 | `python/clock.py` | Clock skill (`current_time`) + the day-granularity date line for the system prompt |
 | `python/websearch.py` | Web search skill (`web_search`) — queries the local searXNG instance; results are summarised by a follow-up LLM call |
+| `python/vision.py` | Vision monitor: samples the camera frames, asks a LAN VLM for a scene summary, injects it after the wake word (motion-gated) |
 | `python/ringtones/` | Timer-expiry ringtone(s) — first audio file plays on expiry, routed per `TTS_TARGET` (`TIMER_SOUND` overrides) |
 | `python/test_skills.py` | Offline tests for the harness, the timer skills and the web search skill |
+| `python/test_vision.py` | Offline tests for the vision monitor (synthetic frames + fake VLM) |
 | `python/say.py`, `python/say` | standalone "say anything" CLI (TTS testing) |
 | `python/probe_tapo.py` | diagnostic: Tapo auth + two-way-audio capability |
 | `python/test_pipeline.py` | offline pipeline test |
@@ -161,6 +169,15 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `TIMER_SOUND` | *(auto)* | Ringtone path for timer/alarm expiry; auto = first audio file in `python/ringtones/`, fallback = spoken announcement |
 | `TIMER_RING_MAX_S` | `600` | Hard cap on ringtone duration — a forgotten ring stops itself after this many seconds (`0` = no cap) |
 | `SEARXNG_URL` | `http://127.0.0.1:8888` | Base URL of the local searXNG instance used by the `web_search` skill (JSON API) |
+| `VISION_ENABLED` | `1` | `0` disables the camera vision monitor entirely |
+| `VISION_URL` | `http://192.168.1.50:8080/v1` | OpenAI-compatible VLM endpoint (your GPU server) |
+| `VISION_MODEL` | `qwen2.5-vl-7b` | Vision model id on that server |
+| `VISION_INTERVAL_S` | `2.0` | Scene-summary sampling interval |
+| `VISION_MAX_AGE_S` | `30.0` | Summaries older than this are never injected into the LLM context |
+| `VISION_MOTION_GATE` | `1` | Skip the VLM while the scene is unchanged (cheap thumbnail diff) |
+| `VISION_MOTION_THRESHOLD` | `6.0` | Mean pixel difference (0–255) above which the scene counts as changed |
+| `VISION_MAX_WIDTH` / `VISION_MAX_TOKENS` | `640` / `80` | Frame downscale width before upload / summary length ceiling |
+| `VISION_TIMEOUT_S` / `VISION_BACKOFF_S` | `25` / `30` | VLM request timeout / pause after a failure (warn once, then retry) |
 | `HAND_STOP_HOLD_S` | `0.4` | How long a thumbs-up must be held (while ringing) to stop the ringtone |
 | `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
 | `CAMERA_PASS` | — | Camera password; `probe_tapo.py`, and fallback cloud password for talkback |
@@ -323,6 +340,36 @@ tells the model *when* to use the skill, so write it for the model; one
 invocation per turn; on failure return `SkillResult(ok=False)` with an honest
 message — the model will relay it verbatim. `TIMERS_ENABLED=0` switches the
 whole skill system off. Unit tests: `python/.venv/bin/python test_skills.py`.
+
+## Camera vision
+
+The assistant can *see* the room — without spying on it. A background monitor
+(`python/vision.py`) taps the same RTSP frames the hand detector already
+receives (no second connection), samples them every `VISION_INTERVAL_S`
+(default 2 s), and asks a vision-language model on the LAN for a one-sentence
+Italian description of the scene.
+
+**Privacy gate:** summaries are produced in the background, but they reach the
+text LLM **only after the wake word fires** — the worker prepends the latest
+fresh summary (`[Contesto telecamera — 12s fa] …`) to your utterance, and
+only while it is ≤ `VISION_MAX_AGE_S` old (default 30 s). Nothing about the
+room is ever sent to the LLM on its own; with `VISION_ENABLED=0` the monitor
+never runs at all.
+
+**Cost control:** a cheap 32×24 grayscale thumbnail diff (the motion gate)
+skips the VLM entirely while the scene is unchanged — a static room costs
+nothing after the first summary. Frames are downscaled to 640 px-wide JPEGs
+before upload; on VLM failure the monitor warns once, backs off for
+`VISION_BACKOFF_S`, and never blocks the main loop.
+
+The VLM endpoint is any OpenAI-compatible server with image support — by
+default `http://192.168.1.50:8080/v1`, a llama.cpp router on your GPU server
+serving `qwen2.5-vl-7b` (a `[qwen2.5-vl-7b]` preset with `model` + `mmproj`
+in its `config.ini`). Frames travel over the LAN to your own hardware;
+nothing else leaves the machine.
+
+Unit tests (offline, synthetic frames + fake VLM):
+`python/.venv/bin/python test_vision.py`.
 
 ## Run
 

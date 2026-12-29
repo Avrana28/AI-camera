@@ -1,16 +1,21 @@
 # PLAN — Voice assistant working doc
 
-**Branch:** `online-search` (from `abab633` on `timers` — the absolute-time
-timers & alarms commit; `main` = `c20f245`). The earlier `transcription-fix`
-work (§§1–10) was merged into main by the user.
-**Current goal (§15):** web search skill — the model queries a local searXNG
-instance (`:8888`) for news/research; results are summarised by a follow-up
-LLM call and the summary is spoken + kept in history.
+**Branch:** `vision` (from `31d01cf` on `online-search` — the web search
+skill; `main` = `c20f245`). The earlier `transcription-fix` work (§§1–10) was
+merged into main by the user.
+**Current goal (§16):** camera vision monitor — sample the RTSP frames every
+~2 s, ask a VLM on the LAN (Qwen2.5-VL on the gpu-server) for a one-sentence
+scene summary, and inject it into the assistant's context **only after the
+wake word** so the room is never monitored on its own.
 
-**Working tree:** clean — the §15 work is committed and pushed on
-`online-search` (user approval 2026-12-29: "commit and push"). Verified:
-compile-checked, 162 unit checks pass, live 3-stage check green (real searXNG
-+ real LLM), credential scan clean. `timers` was already pushed (`abab633`).
+**Working tree:** dirty — §16 work complete (new `python/vision.py` +
+`python/test_vision.py`, `python/main.py` wiring, docs). Unit suites: 41
+vision checks + 162 skills checks pass. Server side: VLM weights + preset in
+place; the first live check passed on Vulkan but then **froze the box** (host
+RAM exhaustion — see §16 "Incident & ROCm rebuild"); llama.cpp was rebuilt with
+the ROCm backend (gfx1030) on the gpu-server and the **real camera-frame check
+passed on the live service** (13.2 s, correct Italian summary, no freeze).
+Commit awaits explicit user OK.
 
 ---
 
@@ -596,6 +601,151 @@ and push"):**
 | `python/test_skills.py` | `test_websearch` + `test_search_followup` (162 checks) |
 | `README.md` | Features bullet, layout row, `SEARXNG_URL` env row, parser fallback list, skills table row, new "Web search (searXNG)" subsection |
 
+### 16. Camera vision monitor — VLM scene summaries (round 33, branch `vision`)
+
+User request (2026-12-29): *"I would start now to work on the visual
+integration in the agent; lets add a visual model that samples the images
+every 2s give a summary of what it can see and send it to the LLM as context
+after the wake work is called so it does not spy on my room all the time"*.
+
+Design: privacy-first — the VLM summarises the scene in the background, but
+summaries reach the text LLM **only after the wake word + transcription**, and
+only while fresh (≤ `VISION_MAX_AGE_S`, default 30 s). A cheap motion gate
+(32×24 grayscale thumbnail diff) skips VLM calls while nothing changes — a
+static room costs nothing. The monitor taps the frames already decoded for
+hand detection (no second RTSP connection).
+
+- **`python/vision.py`** (new): `VisionMonitor` (daemon thread
+  "vision-monitor") — `start()`/`stop()`, `on_frame(frame)` copies the frame
+  only when a tick is pending (the RTSP frame buffer is reused), `context_line()`
+  → `[Contesto telecamera — {age}s fa] {summary}` or "" when stale/missing.
+  `_tick` requests a frame (≤1.5 s wait); `_process` applies the motion gate,
+  JPEG-encodes (PIL, ≤640 px wide, q85) and POSTs an OpenAI vision payload
+  (`content: [text, image_url]`, Italian one-sentence prompt, ≤80 tokens,
+  temp 0.1) to `VISION_URL` (default `http://192.168.1.50:8080/v1`, model
+  `qwen2.5-vl-7b`). On failure: warn once + `VISION_BACKOFF_S` pause (default
+  30 s); never crashes or blocks the main loop. Config via env vars (read per
+  instance; constructor args override) + `monitor_from_env()` factory.
+- **`python/main.py`**: `vision = monitor_from_env()` in `run()` (when STT is
+  available); the main loop feeds frames (`vision.on_frame`); the worker
+  (`_assistant_worker(…, vision=None)`) prepends `vision.context_line()` to
+  the transcript before `ask_llm` (history keeps the raw transcript); the
+  system prompt explains the bracketed camera line; `vision.stop()` in
+  `finally`. `VISION_ENABLED=0` → no monitor at all.
+- **`python/test_vision.py`** (new): offline suite, synthetic frames + fake
+  VLM — JPEG encoding (downscale/aspect/magic bytes), thumbnail/diff, payload
+  shape, context-line format, env/constructor config, on_frame copy semantics,
+  motion gate (identical frames skip, change re-calls, gate off = always),
+  error backoff + warn-once, full loop integration (real thread, fake VLM),
+  stale-summary rejection, factory. **41 checks, all pass** (162 skills checks
+  still green).
+- **Server side (gpu-server 192.168.1.50)**: downloaded
+  `Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf` (4.68 GB) + `mmproj-F16.gguf` (1.35 GB)
+  from `unsloth/Qwen2.5-VL-7B-Instruct-GGUF` into `~/.llama.cpp/models/`;
+  appended a `[qwen2.5-vl-7b]` preset (`model` + `mmproj` + ctx 8192 + temp
+  0.1) to the router's `config.ini` (backup `config.ini.bak-vision`). Needs
+  `sudo systemctl restart llama-server` (user action — sudo needs a password;
+  all 4 resident models were unloaded, so nothing was interrupted). The
+  preset's `mmproj` key support is untested until that restart.
+
+**Live check #1 (synthetic frame, Vulkan build — passed, then crashed the
+box):** after the service restart, a synthetic-image check against the live
+router succeeded — cold load 41.8 s, warm 0.4 s, correct Italian one-liner
+(*"Nessuna persona, due forme geometriche e una parete vuota."*). ~2 min
+later the whole gpu-server froze (ping alive, SSH/HTTP dead) and rebooted at
+17:45:36 UTC.
+
+**Incident post-mortem — RAM exhaustion, not VRAM:** the box has 7.2 GB RAM
+and is *not* idle: a Java app (`paper-26.3-278.jar`, `-Xmx4G`, 2.5 GB RSS) +
+audiobookshelf + 2 Docker streaming services eat ~3.5 GB at idle (~3.6 GB
+available). Loading 4.7 GB model + 1.35 GB mmproj pushed host RAM into the
+4 GB swapfile → thrash → total freeze. Aggravating factor: the llama.cpp
+build was **Vulkan-only** (`GGML_VULKAN=ON`, `GGML_HIP=OFF`) and the log shows
+*"the mmproj graph uses unsupported operators by the backend"* → partial CPU
+fallback → extra host-RAM churn + slow decode (15.7 tok/s). The 10 GB VRAM
+was never the bottleneck. Kernel amdgpu reset/resume lines around the crash
+were a symptom.
+
+**Fix — ROCm rebuild (done, live-verified):** GPU is Navi 22 (RX 6700 XT class,
+**gfx1031**); ROCm 7.2.4 runtime was installed but the binary was Vulkan-only.
+User installed the Ubuntu ROCm dev libs (`libhipblas-dev`/`librocblas-dev`
+7.1.0). Two gotchas found while testing:
+1. Ubuntu's rocBLAS ships **no Tensile library for gfx1031** (only gfx1030,
+   gfx11xx, gfx12xx, gfx9xx) → a gfx1031-targeted build crashes at inference
+   with *"Cannot read TensileLibrary.dat … for GPU arch : gfx1031"*.
+2. Building for gfx1031 **and** setting `HSA_OVERRIDE_GFX_VERSION=10.3.0`
+   (already in the service unit) **segfaults** at load (kernel/code-object
+   arch mismatch).
+   The working combo: **build for gfx1030** (`-DGPU_TARGETS=gfx1030`) +
+   `HSA_OVERRIDE_GFX_VERSION=10.3.0` — gfx1030 code runs on gfx1031 hardware,
+   and rocBLAS finds its gfx1030 Tensile data. Build lives in
+   `~/llama.cpp/build-rocm/` (the user's Vulkan `build/` stays as fallback
+   until the new binary proves itself).
+3. VRAM budget on the 10 GB card: the 4.83 GiB graph-buffer "out of memory"
+   line is **non-fatal** on the gfx1030 build — it is the worst-case
+   vision-graph reservation (image-max-tokens capped at 2116); real frames
+   allocate lazily and fit (`graph reallocs = 0`, 16 graphs reused). Scratch
+   tests on port 8081 passed all three configs: ctx 8192/ubatch 256 → 12.9 s,
+   ctx 16384/ubatch 256 → 12.8 s, **ctx 16384/default ubatch → 10.4 s**
+   (prompt eval 369.6 tok/s, gen 55.7 tok/s). The original fatal OOM was
+   specific to the broken gfx1031/Vulkan builds, not a VRAM ceiling. **No
+   unit-file edit needed** — the service keeps `--ctx-size 16384`, no ubatch
+   flag, and the default ubatch is the fastest.
+4. **Router ctx precedence (from `server-models.cpp`)**: the router's CLI
+   `--ctx-size` is applied *on top of* per-model presets — the `[qwen2.5-vl-7b]`
+   preset's `ctx-size = 8192` is **ignored** whenever the service passes
+   `--ctx-size 16384` (confirmed: the child got 16384 both times). So the
+   VLM cannot get a smaller ctx via the preset alone; the fix is either
+   dropping `--ctx-size` from ExecStart (then each model's preset wins — but
+   the coder models have no preset and the gemma preset asks 32768, changing
+   other models' behaviour) or keeping 16384 and shrinking the compute buffer
+   via `--ubatch-size`. **Resolution:** keep ctx 16384 and the default ubatch —
+   the scratch test showed default ubatch is both fastest (10.4 s) and stable
+   on the gfx1030 build, so no unit-file change is required.
+
+**Live check #2 (real camera frame, ROCm build — passed on the live service):**
+the gfx1030 build finished (`DONE_RC=0`), `libggml-hip.so.1.3.0` is a real
+125 MB kernel blob, CMakeCache confirms `GPU_TARGETS=gfx1030`. Symlink
+`~/.llama.cpp/bin` repointed `build/bin` → `build-rocm/bin` (the user's Vulkan
+`build/` untouched as fallback). The service unit needed **no edit** — it
+already had `HSA_OVERRIDE_GFX_VERSION=10.3.0` (now genuinely required) and
+`--ctx-size 16384`. User ran `sudo systemctl restart llama-server`
+(19:08:37 UTC, MainPID 41510, HTTP 200 on :8080). A **real 1920×1080 camera
+frame** round-tripped in **13.2 s** and the VLM returned the correct Italian
+one-liner: *"Una persona in pigiama con cuffie su, seduta su un divano, con un
+computer portatile, la stanza appare vuota."* Journal confirms the child spawned
+from `build-rocm/bin/llama-server` + ROCm0 buffer lines. RAM peak 2084 MB used /
+5285 MB available (no swap thrash — the freeze scenario is eliminated); VRAM
+7.7 GiB used with headroom. The 4.83 GiB "out of memory" line still appears but
+is non-fatal (worst-case vision-graph reservation; `graph reallocs = 0`).
+
+**Live check #3 (full end-to-end monitor, user in frame, 2026-12-29):** ran the
+real `VisionMonitor` + `FastRTSP` against the live camera for 60 s
+(`.scratch/e2e_vision_test.py`): **905 frames fed, 25 VLM calls, 0 errors**.
+Motion gate behaved exactly as designed — it skipped VLM ticks when the user sat
+still (diff below threshold 6.0) and fired on movement; post-wake
+`context_line()` injection produced a fresh age-stamped line
+(`[Contesto telecamera — 5s fa] …`). The model kept up with the 2 s interval
+(warm). **Gesture recognition confirmed**: the user was deliberately showing the
+middle finger and the VLM repeatedly reported *"mostra il medio dito"*. Two
+limitations diagnosed (both input-quality, not pipeline bugs): (a) the room was
+dark and the camera fell back to **infrared**, so scene detail was poor and the
+model kept saying the room "looked empty" — ambient light would fix this; (b) it
+reported *"due persone"* a few times — a **person shown on the user's monitor**
+was miscounted as a real second person (a known VLM weakness with screens /
+images-of-people). Net: person + gesture + object recognition all functional;
+tuning opportunities are the empty-room phrasing and screen-reflection
+miscounts, not the plumbing.
+
+**Files (uncommitted on `vision` — commit awaits user OK):**
+
+| file | change |
+|------|--------|
+| `python/vision.py` | new — vision monitor: sampling thread, motion gate, VLM client, context line |
+| `python/main.py` | vision wiring: factory in `run()`, frame feed, post-wake context injection, system-prompt note, cleanup |
+| `python/test_vision.py` | new — 41 offline checks |
+| `README.md` | Features bullet, layout rows, `VISION_*` env rows, new "Camera vision" section |
+
 ## Verification done
 
 - [x] All touched files compile (`python -m py_compile`).
@@ -859,3 +1009,10 @@ Voice assistant: medium Whisper STT, TTS routing fix, thinking policy, hot-swap 
       implemented, 162 unit checks pass, live 3-stage check green (real
       searXNG + real LLM), credential scan clean — committed + pushed on
       `online-search` (user: "commit and push", 2026-12-29)
+- [x] **Camera vision monitor** (round 33, §16): `python/vision.py` + main.py
+      wiring — background VLM sampling (every 2 s) with motion gate, injected
+      into the LLM context only after the wake word — implemented, 41 unit
+      checks pass (162 skills checks still green), credential scan clean;
+      gpu-server weights downloaded + router preset added; ROCm (gfx1030)
+      rebuild done and **real camera-frame check passed on the live service**
+      (13.2 s, correct Italian summary, no freeze) — pending: commit (user OK)

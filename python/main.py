@@ -25,6 +25,11 @@ or the constants in the "Voice assistant" config block (env vars:
 WHISPER_MODEL, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_DRY_RUN,
 TTS_ENABLED, TTS_TARGET, TTS_VOICE, TIMERS_ENABLED, TIMERS_MAX,
 TIMER_SOUND, CAMERA_IP, CAMERA_USER, CAMERA_PASS, ...).
+
+Vision: python/vision.py samples the camera every ~2 s and asks a VLM on the
+LAN for a one-sentence scene summary; it is injected into the LLM context
+only after the wake word (VISION_ENABLED=0 disables it, VISION_URL /
+VISION_MODEL point at the VLM server).
 """
 
 import ctypes
@@ -43,6 +48,12 @@ from typing import Callable
 import numpy as np
 
 import skills  # skills harness (python/skills.py); skill modules self-register
+
+try:
+    from vision import monitor_from_env  # camera scene summaries (python/vision.py)
+except ImportError as exc:
+    print(f"[warn] vision monitor unavailable: {exc}")
+    monitor_from_env = None
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -397,7 +408,10 @@ ASSISTANT_SYSTEM_PROMPT = (
     "for the user through the skills listed below — anything not in that "
     "list is impossible (no smart-home control, no device actions). "
     "Never claim to have done something you cannot actually do; if the user "
-    "asks for an action you cannot perform, say so briefly and politely."
+    "asks for an action you cannot perform, say so briefly and politely. "
+    "When a user message starts with a bracketed camera line "
+    "('[Contesto telecamera — ...]'), it is a recent automatic description "
+    "of the room from your camera; use it only when it helps answer."
 )
 
 
@@ -1068,7 +1082,8 @@ def _ring_on_targets(tts, path: str) -> bool:
     return played
 
 
-def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -> None:
+def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event,
+                      vision=None) -> None:
     """Background thread: announce due timers, transcribe clips, query the LLM,
     dispatch any skill call in the reply, print + speak the result."""
     history = ConvHistory()
@@ -1121,8 +1136,16 @@ def _assistant_worker(clip_q, stt: WhisperSTT, tts, speaking: threading.Event) -
         if not text:
             print("[warn] empty transcript — nothing to send")
             continue
+        # Privacy gate: camera summaries reach the LLM only here — after the
+        # wake word fired and the clip was transcribed — and only while fresh.
+        llm_text = text
+        if vision is not None:
+            ctx = vision.context_line()
+            if ctx:
+                llm_text = ctx + "\n\n" + text
+                print(f"[info] vision context: {ctx}")
         try:
-            reply = ask_llm(text, history.messages(turns))
+            reply = ask_llm(llm_text, history.messages(turns))
         except Exception as exc:  # noqa: BLE001
             print(f"[error] LLM request failed: {exc}")
             continue
@@ -1225,6 +1248,7 @@ def run(url: str) -> int:
     vad = None
     speaking = threading.Event()
     tts = None
+    vision = None
     if stt is not None:
         threading.Thread(target=stt.load, daemon=True).start()  # warm in background
         if TTS_ENABLED:
@@ -1237,8 +1261,15 @@ def run(url: str) -> int:
             except Exception as exc:  # noqa: BLE001
                 print(f"[warn] TTS disabled ({exc})")
                 tts = None
+        if monitor_from_env is not None:
+            vision = monitor_from_env()
+        if vision is not None:
+            vision.start()
+            print(f"[info] vision monitor: {vision.url} model={vision.model} "
+                  f"every {vision.interval_s:.1f}s "
+                  f"(motion gate {'on' if vision.motion_gate else 'off'})")
         threading.Thread(
-            target=_assistant_worker, args=(clip_q, stt, tts, speaking),
+            target=_assistant_worker, args=(clip_q, stt, tts, speaking, vision),
             daemon=True, name="assistant"
         ).start()
         try:
@@ -1337,6 +1368,8 @@ def run(url: str) -> int:
 
             # ----- video -----
             frame = stream.get_frame()
+            if frame is not None and vision is not None:
+                vision.on_frame(frame)
             if frame is not None and hands is not None:
                 ts_ms = max(ts_ms + 1, int(time.monotonic() * 1000))
                 mp_img = hands._mp.Image(
@@ -1382,6 +1415,8 @@ def run(url: str) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:
+        if vision is not None:
+            vision.stop()
         stream.close()
         if hands is not None:
             hands.close()
