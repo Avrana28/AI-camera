@@ -29,9 +29,10 @@ text-to-speech all run on the local machine.
   another one.
 - **LLM** — any OpenAI-compatible server (`/v1/chat/completions`).
 - **Skills** — the model can *act*, not just chat: it invokes registered
-  skills (timers out of the box — real timers that ring on expiry). The
-  registry is rendered into the system prompt automatically; adding a
-  capability = one module + one import. See [Skills](#skills-harness).
+  skills (timers and the clock out of the box — real timers that ring on
+  expiry, plus time/date awareness). The registry is rendered into the
+  system prompt automatically; adding a capability = one module + one
+  import. See [Skills](#skills-harness).
 - **Text-to-speech** — Piper neural voices, Italian/English auto-detected from
   the reply. Plays on the PC by default; with `TTS_TARGET=camera` the audio is
   written to a temporary MP3 and streamed to the camera's speaker via pytapo's
@@ -50,6 +51,7 @@ text-to-speech all run on the local machine.
 | `python/tts.py` | Piper TTS backends (PC playback / camera talkback) |
 | `python/skills.py` | Skills harness: registry, prompt rendering, invocation parser, dispatcher |
 | `python/timers.py` | Timer skills (`timer_set` / `timer_list` / `timer_cancel`) + in-process scheduler |
+| `python/clock.py` | Clock skill (`current_time`) + the day-granularity date line for the system prompt |
 | `python/ringtones/` | Timer-expiry ringtone(s) — first audio file plays on expiry, routed per `TTS_TARGET` (`TIMER_SOUND` overrides) |
 | `python/test_skills.py` | Offline tests for the harness and the timer skills |
 | `python/say.py`, `python/say` | standalone "say anything" CLI (TTS testing) |
@@ -147,7 +149,7 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `TTS_ENABLED` | `1` | `0` disables spoken output |
 | `TTS_TARGET` | `pc` | `pc` \| `camera` \| `both` — output for voice replies **and** the timer ringtone |
 | `TTS_VOICE` | *(auto)* | `it`, `en`, or a full voice id like `it_IT-paola-medium` |
-| `TIMERS_ENABLED` | `1` | `0` disables the skills system (no skills registered, model keeps the "I can't do that" honesty) |
+| `TIMERS_ENABLED` | `1` | `0` disables the skills system (no skills registered and no date line; model keeps the "I can't do that" honesty) |
 | `TIMERS_MAX` | `8` | Max concurrent timers (1 s – 24 h each) |
 | `TIMER_SOUND` | *(auto)* | Ringtone path for timer expiry; auto = first audio file in `python/ringtones/`, fallback = spoken announcement |
 | `TIMER_RING_MAX_S` | `600` | Hard cap on ringtone duration — a forgotten ring stops itself after this many seconds (`0` = no cap) |
@@ -217,6 +219,7 @@ bare `{"skill": …}` objects, and leaked native tool-call blocks
 | `timer_set` | `seconds` or `minutes`, optional `label` | Sets a timer (1 s – 24 h); on expiry a ringtone plays, routed per `TTS_TARGET` like the voice |
 | `timer_list` | — | Lists active timers by name with remaining time |
 | `timer_cancel` | `label` (optional) | Cancels one timer by its label; omit it only when exactly one timer is active |
+| `current_time` | — | Speaks the current local time and date ("Sono le 16 e 59, martedì 29 dicembre 2026"); the only way the model learns the hour |
 
 Timers live in the assistant process (lost on restart), are capped by
 `TIMERS_MAX` (default 8), and the worker polls for expiry every ~250 ms even
@@ -238,6 +241,27 @@ player subprocess is terminated; on the camera the Talk stream task is
 cancelled (pytapo's documented stop path, which also releases the speaker).
 As a backstop, `TIMER_RING_MAX_S` (default 600, `0` = off) stops a ring that
 nobody heard about automatically.
+
+### Time & date awareness
+
+The model has no internal clock, so it cannot know the hour on its own. Two
+pieces give it time awareness:
+
+- **`current_time` skill** — when the user asks "che ore sono?", the model
+  calls this skill and its result ("Sono le 16 e 59, martedì 29 dicembre
+  2026.") is spoken verbatim. This is the only way the model learns the
+  exact hour.
+- **A date line in the system prompt** — `python/clock.py` injects a
+  day-granularity "Today is Tuesday, December 29, 2026." line (English, to
+  match the base prompt), so the model can answer date-only questions ("che
+  giorno è?") and do date arithmetic ("quanto manca a Capodanno?") without a
+  skill call. Day granularity is deliberate: a per-minute timestamp would
+  change the system prompt on every request and bust the llama.cpp KV-cache
+  prefix each time, while a day-stable line keeps the prefix cached all day.
+  The exact clock time is fetched on demand through the skill instead.
+
+Both follow the host's local timezone, so the assistant tells the time where
+it actually is.
 
 ### Adding a skill
 

@@ -10,8 +10,9 @@ Voice assistant: when a wake word fires, the last ~1 s of audio plus
 everything up to a pause is captured, transcribed with faster-whisper
 (CPU), sent to a local OpenAI-compatible LLM endpoint, and the reply is
 spoken aloud with Piper TTS (Italian voice by default). The LLM can also
-invoke skills (harness in python/skills.py — e.g. timers, python/timers.py);
-the skill registry is rendered into the system prompt automatically.
+invoke skills (harness in python/skills.py — timers in python/timers.py,
+clock in python/clock.py); the skill registry is rendered into the system
+prompt automatically.
 Set LLM_DRY_RUN=1 to only print the request, TTS_ENABLED=0 to disable
 speech output, and TIMERS_ENABLED=0 to switch the skills off.
 
@@ -370,15 +371,19 @@ TTS_TARGET = os.environ.get("TTS_TARGET", "pc").strip().lower()  # pc|camera|bot
 
 # Skills harness: the LLM invokes registered skills by emitting a
 # SKILL: {...} line in its reply (protocol + parser in python/skills.py).
-# Timers are the first skill set; importing python/timers.py registers them.
+# python/timers.py registers timer_set/list/cancel; python/clock.py
+# registers current_time and provides the day-granularity date line used by
+# build_system_prompt().
 # TIMERS_ENABLED=0 turns the whole skill system off (model sees no skills and
-# keeps the old "I can't do that" honesty).
+# keeps the old "I can't do that" honesty; the date line is omitted too).
 TIMERS_ENABLED = os.environ.get("TIMERS_ENABLED", "1").strip().lower() in (
     "1", "true", "yes", "on",
 )
 if TIMERS_ENABLED:
+    import clock   # noqa: F401 — import side effect registers current_time
     import timers  # noqa: F401 — import side effect registers timer_set/list/cancel
 else:
+    clock = None
     timers = None
 
 ASSISTANT_SYSTEM_PROMPT = (
@@ -394,8 +399,14 @@ ASSISTANT_SYSTEM_PROMPT = (
 
 
 def build_system_prompt() -> str:
-    """Base prompt + the auto-generated skills section (what the model may do)."""
+    """Base prompt + today's date + the auto-generated skills section."""
     parts = [ASSISTANT_SYSTEM_PROMPT]
+    if clock is not None:
+        # Day granularity only: a per-minute timestamp would change the
+        # prompt every minute and bust the llama.cpp KV-cache prefix on
+        # every request.  The exact clock time is fetched on demand through
+        # the current_time skill instead.
+        parts.append(clock.prompt_date_line())
     section = skills.render_prompt()
     if section:
         parts.append(section)

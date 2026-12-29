@@ -1,14 +1,15 @@
 # PLAN — Voice assistant working doc
 
-**Branch:** `timers` (base `c20f245` = main). The earlier `transcription-fix`
-work (§§1–10) was merged into main by the user.
-**Current goal (§11):** real timers + a generic skills harness so the LLM
-knows what it can do.
+**Branch:** `time-skill` (at `09467cf`, the skills/timers commit — shared with
+`timers` and `skill-making`; `main` = `c20f245`). The earlier
+`transcription-fix` work (§§1–10) was merged into main by the user.
+**Current goal (§13):** time & date awareness — the assistant can query the
+clock and answer time-sensitive questions.
 
-**Uncommitted right now** (verified, compile-checked — commit pending user OK):
-`M python/main.py`, `M README.md`, `?? python/skills.py`, `?? python/timers.py`,
-`?? python/test_skills.py`, `?? PLAN.md` (this file — working doc, intentionally
-untracked).
+**Uncommitted right now** (verified, compile-checked, 87 unit checks pass —
+user approved 2026-12-29, "Lets commit and push"): `M python/main.py`, `M python/skills.py`,
+`M python/test_skills.py`, `M README.md`, `M PLAN.md` (this file),
+`?? python/clock.py`.
 
 ---
 
@@ -439,6 +440,57 @@ Voice assistant: skills harness + real timers with ringtone expiry
 - README: Skills section, env rows, Features/layout entries.
 ```
 
+### 13. Time & date awareness (round 27, branch `time-skill`)
+
+User directive (2026-12-29): *"We should now be in the time-skill branch, I
+want it to respond to time sensitive questions so it has to be able to query
+time and date."*
+
+The model has no internal clock — "che ore sono?" would otherwise be a
+hallucination (or an honest "non lo so"). Two complementary pieces, chosen
+after reading the dispatch flow (the model emits a `SKILL:` line → the skill
+runs → **the result is spoken verbatim**, there is no tool loop):
+
+- **`current_time` skill** (`python/clock.py`, new module): the model calls it
+  for any "che ore sono?" question; the result is one spoken-Italian sentence.
+  `fmt_time_it` handles the special cases — mezzanotte/mezzogiorno, "È l'una"
+  for one o'clock, "in punto" on the hour — and uses digits (not words), the
+  style of `timers.fmt_duration` that Piper reads naturally; `fmt_date_it`
+  gives "martedì 29 dicembre 2026". Together: "Sono le 16 e 59, martedì 29
+  dicembre 2026.". It also returns structured `data` (`hour`/`minute`/`iso`)
+  for future skills. Both follow the host timezone (Europe/Rome), so the
+  assistant tells the time where it actually is.
+- **Day-granularity date line in the system prompt** (`clock.prompt_date_line`,
+  wired into `main.build_system_prompt` between the base prompt and the skills
+  section): "Today is Tuesday, December 29, 2026." (English, to match the base
+  prompt). This lets the model answer date-only questions ("che giorno è?")
+  and date arithmetic ("quanto manca a Capodanno?") **without a skill call**.
+  Day granularity is deliberate: llama.cpp caches the prompt prefix (KV cache),
+  so a per-minute timestamp would change the system prompt on every request and
+  bust the cache each time, while a day-stable line keeps the prefix cached all
+  day. The exact clock time is fetched on demand through the skill instead —
+  that is the only place the hour ever appears.
+- `skills.render_prompt()` live-state rule extended to name the clock: "Never
+  answer from memory about live state (active timers, their remaining time,
+  **the current clock time**, …)" — steers the model to call `current_time`
+  rather than guess.
+- `TIMERS_ENABLED=0` gates the clock too (no skill registered, no date line),
+  keeping the whole skill system behind the single existing switch.
+- Live verification (2026-12-29): "Che ore sono?" against the running
+  llama.cpp server → the model emits exactly
+  `SKILL: {"name": "current_time", "args": {}}`; dispatch speaks "Sono le 16 e
+  59, martedì 29 dicembre 2026.".
+
+**Files (commit pending user OK, branch `time-skill`):**
+
+| file | change |
+|------|--------|
+| `python/clock.py` | new — `current_time` skill + Italian time/date formatters + `prompt_date_line()` (injectable `now` for tests) |
+| `python/main.py` | imports `clock` next to `timers` (same `TIMERS_ENABLED` gate); `build_system_prompt()` injects the day-granularity date line |
+| `python/skills.py` | `render_prompt()` live-state rule now explicitly covers the current clock time |
+| `python/test_skills.py` | `test_clock()` — formatters (all special cases), date line (Tue/Sun fixtures), registration/dispatch, system-prompt integration; prompt-lists check extended to `current_time` (**87 checks, all pass**) |
+| `README.md` | Features bullet, layout row `python/clock.py`, `TIMERS_ENABLED` row, `current_time` skills-table row, new "Time & date awareness" subsection |
+
 ## Verification done
 
 - [x] All touched files compile (`python -m py_compile`).
@@ -687,3 +739,9 @@ Voice assistant: medium Whisper STT, TTS routing fix, thinking policy, hot-swap 
 - [x] **Commit** (user approval 2026-12-29: "the timer skill is done you can
       commit and push") — branch `timers`, incl. the placeholder ringtone as
       the default (user's file, user's call — swap when a real one exists)
+- [x] **Time & date awareness** (round 27, §13): `current_time` skill +
+      day-granularity date line in the system prompt — implemented, 87 checks
+      pass, live-verified the model emits `SKILL: current_time` for
+      "Che ore sono?"
+- [x] **Commit** (user approval 2026-12-29: "Lets commit and push") —
+      branch `time-skill`, credential scan clean

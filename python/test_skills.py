@@ -7,14 +7,16 @@ No audio, no network, no camera — pure logic.  Run:
 
 Covers: invocation parsing (all accepted forms + junk rejection), argument
 validation/coercion, dispatch error paths, the TimerManager (scheduling,
-expiry, cap, cancel), the rendered skills prompt, ringtone target routing
-(TTS_TARGET), and ringtone stop (ring sessions, duration cap, thumbs-up
-gesture geometry).
+expiry, cap, cancel), the rendered skills prompt, the clock skill (Italian
+time/date formatting, the day-granularity date line), ringtone target
+routing (TTS_TARGET), and ringtone stop (ring sessions, duration cap,
+thumbs-up gesture geometry).
 """
 
 import sys
 import time
 
+import clock
 import skills
 import timers
 from skills import Skill, SkillResult, validate_args
@@ -263,9 +265,78 @@ def test_manager() -> None:
 def test_prompt() -> None:
     section = skills.render_prompt()
     check("prompt mentions SKILL protocol", "SKILL:" in section)
-    for name in ("timer_set", "timer_list", "timer_cancel"):
+    for name in ("timer_set", "timer_list", "timer_cancel", "current_time"):
         check(f"prompt lists {name}", f"- {name}" in section)
     check("prompt has rules", "Never invent skill names" in section)
+
+
+# --------------------------------------------------------------------------
+# Clock skill (time & date awareness)
+# --------------------------------------------------------------------------
+
+def test_clock() -> None:
+    """Italian time/date formatting, the day-granularity date line, and the
+    current_time skill registration/dispatch — all offline."""
+    # --- fmt_time_it: special cases + regular forms -------------------------
+    check("mezzanotte", clock.fmt_time_it(0, 0) == "È mezzanotte",
+          clock.fmt_time_it(0, 0))
+    check("mezzanotte e 30", clock.fmt_time_it(0, 30) == "È mezzanotte e 30",
+          clock.fmt_time_it(0, 30))
+    check("l'una in punto", clock.fmt_time_it(1, 0) == "È l'una in punto",
+          clock.fmt_time_it(1, 0))
+    check("l'una e 5", clock.fmt_time_it(1, 5) == "È l'una e 5",
+          clock.fmt_time_it(1, 5))
+    check("mezzogiorno", clock.fmt_time_it(12, 0) == "È mezzogiorno",
+          clock.fmt_time_it(12, 0))
+    check("le 12 e 30", clock.fmt_time_it(12, 30) == "Sono le 12 e 30",
+          clock.fmt_time_it(12, 30))
+    check("le 16 e 55", clock.fmt_time_it(16, 55) == "Sono le 16 e 55",
+          clock.fmt_time_it(16, 55))
+    check("le 13 in punto", clock.fmt_time_it(13, 0) == "Sono le 13 in punto",
+          clock.fmt_time_it(13, 0))
+    check("le 23 e 59", clock.fmt_time_it(23, 59) == "Sono le 23 e 59",
+          clock.fmt_time_it(23, 59))
+
+    # --- fmt_date_it: fixed struct_time fixtures -----------------------------
+    # 2026-12-29 = Tuesday (tm_wday=1), 2026-12-27 = Sunday (tm_wday=6).
+    tue = time.strptime("2026-12-29 16:55", "%Y-%m-%d %H:%M")
+    sun = time.strptime("2026-12-27 09:00", "%Y-%m-%d %H:%M")
+    check("date Tuesday", clock.fmt_date_it(tue) == "martedì 29 dicembre 2026",
+          clock.fmt_date_it(tue))
+    check("date Sunday", clock.fmt_date_it(sun) == "domenica 27 dicembre 2026",
+          clock.fmt_date_it(sun))
+
+    # --- prompt_date_line: injectable, day granularity -----------------------
+    check("date line Tuesday",
+          clock.prompt_date_line(tue) == "Today is Tuesday, December 29, 2026.",
+          clock.prompt_date_line(tue))
+    check("date line Sunday",
+          clock.prompt_date_line(sun) == "Today is Sunday, December 27, 2026.",
+          clock.prompt_date_line(sun))
+    # No-arg call uses the host clock; just check the shape.
+    check("date line no-arg starts 'Today is'",
+          clock.prompt_date_line().startswith("Today is "),
+          clock.prompt_date_line())
+
+    # --- skill registration + dispatch ---------------------------------------
+    check("current_time registered", skills.get("current_time") is not None)
+    res = skills.execute("current_time", {})
+    check("current_time ok", res.ok, res.text)
+    # Spoken text: "<time>, <date>." — starts with the time phrase, ends with '.'.
+    check("current_time text shape",
+          res.text.startswith(("Sono le", "È ")) and res.text.endswith("."),
+          res.text)
+    check("current_time data iso", len(res.data.get("iso", "")) == 10,
+          repr(res.data))
+    check("current_time data hour range", 0 <= res.data.get("hour", -1) <= 23,
+          repr(res.data))
+
+    # --- system prompt integration (main.build_system_prompt) ----------------
+    import main
+    prompt = main.build_system_prompt()
+    check("system prompt has date line", "Today is" in prompt, prompt[:200])
+    check("date line before skills section",
+          prompt.index("Today is") < prompt.index("## Skills"))
 
 
 # --------------------------------------------------------------------------
@@ -404,7 +475,7 @@ def test_ring_stop() -> None:
 
 def main() -> int:
     for fn in (test_parse, test_validate, test_execute, test_manager,
-               test_prompt, test_ring_routing, test_ring_stop):
+               test_prompt, test_clock, test_ring_routing, test_ring_stop):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print(f"\n{'ALL PASS' if not FAILURES else f'{len(FAILURES)} FAILURE(S): {FAILURES}'}")

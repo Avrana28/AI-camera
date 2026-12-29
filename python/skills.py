@@ -149,7 +149,8 @@ def render_prompt() -> str:
         "  user honestly.",
         "- For questions or chat, answer normally — do not invoke a skill.",
         "- Never answer from memory about live state (active timers, their",
-        "  remaining time, …): call the relevant skill to check first.",
+        "  remaining time, the current clock time, …): call the relevant",
+        "  skill to check first.",
         "",
         "Available skills:",
     ]
