@@ -9,7 +9,7 @@ A fully local voice assistant that runs against an RTSP IP camera (developed on 
 Tapo TC70; any camera exposing an RTSP stream with audio works):
 
 ```
-RTSP audio ──► openWakeWord ("hey jarvis") ──► capture until you stop talking
+RTSP audio ──► openWakeWord (wake word, default "alexa") ──► capture until you stop talking
             ──► faster-whisper STT ──► local LLM (OpenAI-compatible API)
             ──► Piper TTS ──► spoken reply (PC speakers, or camera talkback)
 ```
@@ -19,8 +19,10 @@ text-to-speech all run on the local machine.
 
 ## Features
 
-- **Wake word** — openWakeWord's bundled `hey_jarvis` model (ONNX, ships inside
-  the wheel).
+- **Wake word** — openWakeWord; the bundled ONNX models ship inside the wheel.
+  Defaults to the `alexa` model (easy to say in Italian); set `WAKEWORD_MODEL`
+  to pick another bundled model or a custom `.onnx` (e.g. a self-trained one
+  dropped into `python/models/`).
 - **Voice-activity capture** — silero VAD records from speech onset until ~5 s
   of trailing silence; hard cap 30 s (`MAX_CLIP_S`, configurable).
 - **Speech-to-text** — faster-whisper on CPU (int8); the `medium` model is
@@ -133,7 +135,9 @@ automatically into `python/models/` (gitignored):
 - `hand_landmarker.task` (MediaPipe)
 - Piper voices `it_IT-paola-medium` + `en_US-lessac-medium`
 
-The wake-word model ships inside the openwakeword wheel.
+Wake-word models ship inside the openwakeword wheel. Custom `.onnx` models can be
+dropped into `python/models/` and selected with `WAKEWORD_MODEL` (custom models
+take precedence over bundled ones).
 
 ## Configuration
 
@@ -143,6 +147,8 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RTSP_URL` | — | `rtsp://USER:PASS@CAM_IP:554/stream1` (or pass as argv[1]) |
+| `WAKEWORD_MODEL` | `alexa` | Wake-word model: a substring of a bundled model (`alexa`, `hey_jarvis`, `hey_marvin`, `timer`, `weather`), or a path to a custom `.onnx` (e.g. one in `python/models/`) |
+| `WAKEWORD_THRESHOLD` | `0.5` | Detection confidence threshold (0–1); lower = more sensitive, more false positives |
 | `LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
 | `LLM_MODEL` | *(auto)* | Model id to use. Auto-detect prefers a model the server reports as `loaded` (avoids triggering a load that can collide with the resident model on constrained VRAM/RAM); set explicitly to pin a specific model |
 | `LLM_API_KEY` | *(empty)* | Bearer token, if your server requires one |
@@ -381,7 +387,8 @@ LLM_MODEL=your-model-id \
 # or: .venv/bin/python main.py "rtsp://USER:PASS@CAM_IP:554/stream1"
 ```
 
-Say **"hey jarvis"**, then speak (up to 30 s; it stops after 5 s of silence).
+Say the wake word (**"alexa"** by default — change with `WAKEWORD_MODEL`), then
+speak (up to 30 s; it stops after 5 s of silence).
 The transcript and the LLM reply are printed, and the reply is spoken aloud.
 
 Quick TTS smoke test (no camera required):

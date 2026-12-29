@@ -22,7 +22,7 @@ Usage:
 
 Customise behaviour by editing the on_wakeword() / on_hands() hooks below,
 or the constants in the "Voice assistant" config block (env vars:
-WHISPER_MODEL, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_DRY_RUN,
+WAKEWORD_MODEL, WAKEWORD_THRESHOLD, WHISPER_MODEL, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_DRY_RUN,
 TTS_ENABLED, TTS_TARGET, TTS_VOICE, TIMERS_ENABLED, TIMERS_MAX,
 TIMER_SOUND, CAMERA_IP, CAMERA_USER, CAMERA_PASS, ...).
 
@@ -200,26 +200,66 @@ class FastRTSP:
 # Wake word (openWakeWord)
 # --------------------------------------------------------------------------
 
-WAKEWORD_THRESHOLD = 0.5
+WAKEWORD_THRESHOLD = float(os.environ.get("WAKEWORD_THRESHOLD", "0.5"))
 WAKEWORD_COOLDOWN_S = 4.0  # ignore repeat detections for this long
+# Wake-word model selection. May be either:
+#   - a substring of a model file name (e.g. "alexa", "hey_jarvis", "jarvis"), or
+#   - a direct path to a custom .onnx model (e.g. a freshly trained Italian
+#     "jarvis"). Models dropped into python/models/ (next to hand_landmarker.task)
+#     are picked up automatically and take precedence over bundled ones.
+# Default is the interim "alexa" (easy to say in Italian) until a custom Italian
+# "jarvis" model is trained; point WAKEWORD_MODEL at it afterwards.
+WAKEWORD_MODEL = os.environ.get("WAKEWORD_MODEL", "alexa")
 
 
-def _bundled_wakeword_models():
-    """Paths to the .onnx wake-word models shipped inside openwakeword."""
-    import openwakeword
+def _wakeword_candidates():
+    """All .onnx wake-word candidates: python/models/ (custom) + openwakeword bundled."""
+    candidates = []
+    custom_dir = os.path.join(_HERE, "models")
+    if os.path.isdir(custom_dir):
+        candidates += [
+            os.path.join(custom_dir, f)
+            for f in sorted(os.listdir(custom_dir))
+            if f.endswith(".onnx")
+        ]
+    try:
+        import openwakeword
 
-    res = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
-    if not os.path.isdir(res):
+        res = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
+    except Exception:
+        return candidates
+    if os.path.isdir(res):
+        skip = {"melspectrogram", "embedding_model", "silero_vad"}
+        candidates += [
+            os.path.join(res, f)
+            for f in sorted(os.listdir(res))
+            if f.endswith(".onnx") and f.rsplit(".", 1)[0] not in skip
+        ]
+    return candidates
+
+
+def _resolve_wakeword_models():
+    """Resolve which wake-word model(s) to load, honouring WAKEWORD_MODEL."""
+    models = _wakeword_candidates()
+    if not models:
         return []
-    skip = {"melspectrogram", "embedding_model", "silero_vad"}
-    models = sorted(
-        os.path.join(res, f)
-        for f in os.listdir(res)
-        if f.endswith(".onnx") and f.rsplit(".", 1)[0] not in skip
-    )
-    # Prefer the model the original script used, fall back to the first.
+    wanted = (WAKEWORD_MODEL or "").strip()
+    # 1) Direct path to a .onnx file (a custom model).
+    if wanted.endswith(".onnx") and os.path.isfile(wanted):
+        return [wanted]
+    # 2) Substring match on candidate file names (e.g. "alexa", "jarvis").
+    if wanted:
+        matches = [m for m in models if wanted.lower() in os.path.basename(m).lower()]
+        if matches:
+            return [matches[0]]
+        print(
+            f"[warn] wake word '{wanted}' not found among available models; "
+            "falling back to the default",
+            file=sys.stderr,
+        )
+    # 3) Default: prefer "alexa" (Italian-friendly), else the first candidate.
     for m in models:
-        if "hey_jarvis" in os.path.basename(m):
+        if "alexa" in os.path.basename(m).lower():
             return [m]
     return models[:1]
 
@@ -228,9 +268,9 @@ def load_wakeword():
     """Instantiate the openWakeWord Model (tolerant of 0.4.x / 0.6.x APIs)."""
     from openwakeword.model import Model
 
-    paths = _bundled_wakeword_models()
+    paths = _resolve_wakeword_models()
     if not paths:
-        raise RuntimeError("no bundled openWakeWord models found in the package")
+        raise RuntimeError("no wake-word models found (bundled or in python/models/)")
     try:
         return Model(wakeword_model_paths=paths)  # 0.4.x / newer API
     except TypeError:
