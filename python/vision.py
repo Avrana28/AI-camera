@@ -4,9 +4,9 @@
 The main loop already decodes RGB frames from the RTSP stream (hand
 detection); ``VisionMonitor`` taps the same frames *without* a second RTSP
 connection.  A background thread samples them every ``VISION_INTERVAL_S``
-(default 2 s), asks a vision-language model on the LAN for a one-sentence
-Italian description of the scene, and keeps the latest summary with its
-timestamp.
+(default 2 s), asks a vision-language model on the LAN for a detailed
+Italian description of the scene (3-4 sentences: people, objects, anything
+noteworthy), and keeps the latest summary with its timestamp.
 
 Privacy gate: summaries are sampled in the background, but they are only
 ever injected into the assistant's LLM context *after* the wake word fires
@@ -21,6 +21,13 @@ Cost control:
 - Ticks are skipped while a previous VLM call is still running.
 - On VLM failure: one warning, then a ``VISION_BACKOFF_S`` pause — the
   monitor never crashes or blocks the main loop.
+
+Focus steering: the assistant LLM can call the ``vision_focus`` skill to
+say *what* to look for ("il cane", "la porta d'ingresso").  The monitor
+forces one re-sample even when the scene is static, appends the hint to
+the VLM prompt, and keeps it active for ``VISION_FOCUS_TTL_S`` so later
+background summaries stay on-topic.  The skill waits for that focused
+summary and returns it to the model as follow-up material.
 
 Frames travel over the LAN to the VLM server (your own gpu-server) for
 summarisation; nothing else leaves the machine.
@@ -40,9 +47,12 @@ Config (env vars, all optional):
                              (default 6.0; higher = fewer VLM calls).
 - ``VISION_MAX_WIDTH``     — frames are downscaled to this width before
                              encoding (default 640).
-- ``VISION_MAX_TOKENS``    — cap on the VLM reply (default 80).
+- ``VISION_MAX_TOKENS``    — cap on the VLM reply (default 200; the
+                              detailed prompt needs room for 3-4 sentences).
 - ``VISION_TIMEOUT_S``     — read timeout for the VLM call (default 25).
 - ``VISION_BACKOFF_S``     — pause after a VLM failure (default 30).
+- ``VISION_FOCUS_TTL_S``    — how long a ``vision_focus`` hint keeps
+                              steering summaries (default 90.0).
 
 Spoken-facing texts are in Italian — this assistant is tuned for Italian.
 """
@@ -64,17 +74,47 @@ import numpy as np
 DEFAULT_URL = "http://192.168.1.50:8080/v1"
 DEFAULT_MODEL = "qwen2.5-vl-7b"
 
-# One short Italian sentence: people, main objects, anything noteworthy.
-# The reply is context material for the text LLM, not spoken text.
+# A short but detailed Italian description (3-4 sentences): people (count,
+# what they do, what they wear), main objects/furniture and where they are,
+# and anything noteworthy (someone entering/leaving, moved or new objects,
+# pets, open doors/windows). The reply is context material for the text LLM,
+# not spoken text.
 SCENE_PROMPT = (
-    "Descrivi questa immagine in UNA sola frase breve in italiano: quante "
-    "persone ci sono, gli oggetti principali e se la stanza sembra vuota o "
-    "c'è qualcosa di nuovo. Rispondi solo con la frase, senza preamboli "
-    "né domande."
+    "Descrivi questa immagine in italiano con 3-4 frasi: quante persone "
+    "ci sono, cosa stanno facendo e cosa indossano; gli oggetti e i mobili "
+    "principali e dove si trovano nella stanza; e qualsiasi dettaglio degno "
+    "di nota — qualcuno che entra o esce, oggetti mossi o nuovi, animali, "
+    "porte o finestre aperte. Rispondi solo con la descrizione, senza "
+    "preamboli né domande."
 )
 
 _THUMB_SIZE = (32, 24)  # motion-gate thumbnail (w, h)
 _FRAME_WAIT_S = 1.5     # max wait for the main loop to hand over a frame
+_FOCUS_WAIT_SLACK_S = 5.0  # slack on top of timeout+interval in the skill wait
+
+# Focus steering — the assistant can tell the monitor what to look for, so
+# summaries describe what matters in the conversation, not everything.
+DEFAULT_FOCUS_TTL_S = 90.0
+_FOCUS_MAX_CHARS = 200
+_FOCUS_TEMPLATE = (
+    "\n\nFocus della conversazione: «{hint}». Concentrati soprattutto su "
+    "questo elemento e descrivilo in dettaglio (dov'è, com'è, cosa sta "
+    "facendo); menziona il resto della scena solo se rilevante per il focus."
+)
+
+
+def sanitize_focus(hint: str) -> str:
+    """Normalize a focus hint: collapse whitespace, drop quote characters
+    (the hint is embedded inside «…» in the prompt), cap the length."""
+    cleaned = " ".join((hint or "").split())
+    for ch in ("«", "»", "\u201c", "\u201d", '"', "'"):
+        cleaned = cleaned.replace(ch, "")
+    return cleaned[:_FOCUS_MAX_CHARS].strip()
+
+
+def focus_prompt(base_prompt: str, hint: str) -> str:
+    """``base_prompt`` with the conversation-focus hint appended."""
+    return base_prompt + _FOCUS_TEMPLATE.format(hint=hint)
 
 
 def enabled_from_env() -> bool:
@@ -124,7 +164,7 @@ def encode_jpeg_data_url(frame: np.ndarray, max_width: int = 640,
 
 
 def build_payload(data_url: str, model: str, prompt: str = SCENE_PROMPT,
-                  max_tokens: int = 80, temperature: float = 0.1) -> dict:
+                  max_tokens: int = 200, temperature: float = 0.1) -> dict:
     """OpenAI-compatible chat-completions payload carrying one image."""
     return {
         "model": model,
@@ -161,7 +201,7 @@ class VisionMonitor:
                  motion_threshold: float | None = None,
                  max_width: int | None = None, max_tokens: int | None = None,
                  timeout_s: float | None = None, backoff_s: float | None = None,
-                 prompt: str | None = None):
+                 prompt: str | None = None, focus_ttl_s: float | None = None):
         env = os.environ.get
         self.url = (url or env("VISION_URL", DEFAULT_URL)).rstrip("/")
         self.model = model or env("VISION_MODEL", DEFAULT_MODEL)
@@ -177,12 +217,15 @@ class VisionMonitor:
         self.max_width = int(max_width if max_width is not None
                              else env("VISION_MAX_WIDTH", "640"))
         self.max_tokens = int(max_tokens if max_tokens is not None
-                              else env("VISION_MAX_TOKENS", "80"))
+                              else env("VISION_MAX_TOKENS", "200"))
         self.timeout_s = float(timeout_s if timeout_s is not None
                                else env("VISION_TIMEOUT_S", "25"))
         self.backoff_s = float(backoff_s if backoff_s is not None
                                else env("VISION_BACKOFF_S", "30"))
         self.prompt = prompt or SCENE_PROMPT
+        self.focus_ttl_s = float(focus_ttl_s if focus_ttl_s is not None
+                                 else env("VISION_FOCUS_TTL_S",
+                                          str(DEFAULT_FOCUS_TTL_S)))
 
         self._lock = threading.Lock()
         self._summary = ""
@@ -195,6 +238,9 @@ class VisionMonitor:
         self._thread: threading.Thread | None = None
         self._backoff_until = 0.0
         self._warned = False
+        self._focus: tuple[str, float] | None = None  # (hint, expiry ts)
+        self._summary_focus: str | None = None  # hint that produced _summary
+        self._force_sample = False  # bypass the motion gate on the next tick
         # observability for tests / diagnostics
         self.vlm_calls = 0
         self.errors = 0
@@ -245,6 +291,49 @@ class VisionMonitor:
         with self._lock:
             return self._summary, self._summary_ts
 
+    # ----- focus steering (used by the vision_focus skill) -----
+
+    def set_focus(self, hint: str, ttl_s: float | None = None) -> None:
+        """Steer upcoming VLM sampling toward ``hint`` for ``ttl_s`` seconds
+        (default ``focus_ttl_s``).  Forces one re-sample right away — even
+        when the scene is static — so the user does not wait for a change
+        that never comes.  Empty hints are ignored."""
+        hint = sanitize_focus(hint)
+        if not hint:
+            return
+        ttl = self.focus_ttl_s if ttl_s is None else float(ttl_s)
+        with self._lock:
+            self._focus = (hint, time.monotonic() + max(0.0, ttl))
+            self._force_sample = True
+
+    def clear_focus(self) -> None:
+        """Drop the focus hint; the next sample re-baselines generically."""
+        with self._lock:
+            if self._focus is not None:
+                self._focus = None
+                self._force_sample = True
+
+    def focus_line(self) -> str | None:
+        """The active focus hint, or None (expires lazily)."""
+        with self._lock:
+            return self._active_focus()
+
+    def summary_focus(self) -> str | None:
+        """The hint that produced the latest summary (None = generic)."""
+        with self._lock:
+            return self._summary_focus
+
+    def _active_focus(self) -> str | None:
+        """Caller holds ``_lock``: expire lazily, return the hint."""
+        if self._focus is None:
+            return None
+        hint, expiry = self._focus
+        if time.monotonic() >= expiry:
+            self._focus = None
+            self._force_sample = True  # re-sample generically after expiry
+            return None
+        return hint
+
     # ----- internals -----
 
     def _loop(self) -> None:
@@ -286,12 +375,17 @@ class VisionMonitor:
         thumb = _thumbnail(frame)
         if thumb is None:
             return
-        if self.motion_gate:
+        with self._lock:
+            force = self._force_sample
+            self._force_sample = False
+            hint = self._active_focus()
+        prompt = focus_prompt(self.prompt, hint) if hint else self.prompt
+        if self.motion_gate and not force:
             diff = scene_changed(self._prev_thumb, thumb)
             if diff < self.motion_threshold:
                 return  # scene unchanged — keep the previous summary, skip VLM
         data_url = encode_jpeg_data_url(frame, max_width=self.max_width)
-        summary = self._ask_vlm(data_url)
+        summary = self._ask_vlm(data_url, prompt=prompt)
         # Only move the motion reference when the VLM actually ran, so slow
         # gradual changes accumulate instead of resetting every tick.
         self._prev_thumb = thumb
@@ -300,12 +394,14 @@ class VisionMonitor:
             with self._lock:
                 self._summary = summary
                 self._summary_ts = time.monotonic()
+                self._summary_focus = hint
             self._warned = False  # a success clears the warn-once latch
 
-    def _ask_vlm(self, data_url: str) -> str:
+    def _ask_vlm(self, data_url: str, prompt: str | None = None) -> str:
         import requests
 
-        payload = build_payload(data_url, self.model, prompt=self.prompt,
+        payload = build_payload(data_url, self.model,
+                                prompt=prompt or self.prompt,
                                 max_tokens=self.max_tokens)
         self.vlm_calls += 1
         r = requests.post(f"{self.url}/chat/completions", json=payload,
@@ -320,3 +416,102 @@ def monitor_from_env() -> VisionMonitor | None:
     if not enabled_from_env():
         return None
     return VisionMonitor()
+
+
+# --------------------------------------------------------------------------
+# Skills-harness adapter — lets the assistant steer what the camera looks at
+# --------------------------------------------------------------------------
+
+_ACTIVE: VisionMonitor | None = None
+_active_lock = threading.Lock()
+
+
+def set_active_monitor(mon: VisionMonitor | None) -> None:
+    """main.py registers the running monitor (None on shutdown); the
+    ``vision_focus`` skill samples through it."""
+    global _ACTIVE
+    with _active_lock:
+        _ACTIVE = mon
+
+
+def active_monitor() -> VisionMonitor | None:
+    with _active_lock:
+        return _ACTIVE
+
+
+def _vision_focus_skill(args: dict):
+    """Handler for ``vision_focus``: set the focus hint, wait for the next
+    focused summary, hand it back as follow-up material for the LLM."""
+    import skills
+
+    mon = active_monitor()
+    if mon is None:
+        return skills.SkillResult(
+            "La telecamera non è attiva, non posso guardarla adesso.", ok=False)
+    target = sanitize_focus(str(args.get("target") or ""))
+    if not target:
+        return skills.SkillResult(
+            "Dimmi su che cosa devo concentrare la telecamera.", ok=False)
+    ttl = args.get("seconds")
+    ttl_s = mon.focus_ttl_s if ttl is None else float(ttl)
+    ttl_s = min(max(ttl_s, 5.0), 600.0)
+
+    _, ts_before = mon.latest()  # (summary, ts) — we only care about ts
+    mon.set_focus(target, ttl_s=ttl_s)
+    # The monitor's own loop produces the focused sample (motion gate
+    # bypassed); wait for a summary newer than before that carries this
+    # exact hint — a generic call still in flight is ignored.
+    deadline = time.monotonic() + mon.timeout_s + mon.interval_s \
+        + _FOCUS_WAIT_SLACK_S
+    while time.monotonic() < deadline:
+        summary, ts = mon.latest()
+        if ts > ts_before and summary and (mon.summary_focus() or "") == target:
+            return skills.SkillResult(
+                summary, ok=True, followup=True,
+                data={"kind": "vision", "focus": target})
+        time.sleep(0.2)
+    # Honest failure; the focus stays active (until its TTL) so background
+    # samples keep steering toward it and the next question may succeed.
+    return skills.SkillResult(
+        "Non sono riuscito a ottenere una descrizione dalla telecamera.",
+        ok=False)
+
+
+def _register_focus_skill() -> None:
+    try:
+        import skills
+    except ImportError:
+        return
+    if skills.get("vision_focus") is not None:
+        return  # already registered (e.g. module re-imported)
+    skills.register(skills.Skill(
+        name="vision_focus",
+        description=(
+            "Look closely at something in the room through the camera and "
+            "report back. Use it when the bracketed camera context is too "
+            "vague, stale, or off-topic for the user's question, or when "
+            "the user asks to check something specific (a person, an "
+            "object, a door, a pet). Give a short Italian noun phrase as "
+            "target ('il cane sul divano', 'la porta d'ingresso'); the "
+            "reply is a detailed description centred on it, and the focus "
+            "also keeps later background summaries on-topic for a while."
+        ),
+        args={
+            "target": {
+                "type": "str", "required": True,
+                "description": (
+                    "What the camera should focus on: a short Italian noun "
+                    "phrase, converted from the user's request."),
+            },
+            "seconds": {
+                "type": "float", "required": False,
+                "description": (
+                    "How long the focus stays active in seconds "
+                    "(default 90, clamped 5-600)."),
+            },
+        },
+        handler=_vision_focus_skill,
+    ))
+
+
+_register_focus_skill()

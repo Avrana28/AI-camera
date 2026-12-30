@@ -98,7 +98,8 @@ def test_payload() -> None:
           and msgs[0]["content"][1].get("type") == "image_url"
           and msgs[0]["content"][1]["image_url"]["url"].endswith("AAA"))
     check("OpenAI vision payload shape", ok)
-    check("default prompt is Italian", "frase" in vision.SCENE_PROMPT)
+    check("default prompt asks for a multi-sentence Italian description",
+          "frasi" in vision.SCENE_PROMPT and "persone" in vision.SCENE_PROMPT)
 
 
 def test_context_line() -> None:
@@ -132,7 +133,9 @@ def test_config() -> None:
               m2.url == "http://x/v1" and m2.model == "test-model")
         check("defaults sane",
               vision.VisionMonitor(url="u").max_age_s == 30.0
-              and vision.VisionMonitor(url="u").motion_gate is True)
+              and vision.VisionMonitor(url="u").motion_gate is True
+              and vision.VisionMonitor(url="u").max_tokens == 200
+              and vision.VisionMonitor(url="u").prompt == vision.SCENE_PROMPT)
     finally:
         for k, v in old.items():
             if v is None:
@@ -178,7 +181,7 @@ def test_on_frame_copy() -> None:
 def test_motion_gate() -> None:
     m = vision.VisionMonitor(motion_threshold=6.0)
     urls: list[str] = []
-    m._ask_vlm = lambda url: (urls.append(url), "stanza vuota")[1]
+    m._ask_vlm = lambda url, prompt=None: (urls.append(url), "stanza vuota")[1]
     frame_a = _rgb_frame(color=(100, 100, 100))
     frame_b = _rgb_frame(color=(250, 250, 250))
 
@@ -197,7 +200,7 @@ def test_motion_gate() -> None:
     # Gate off -> every frame calls.
     m2 = vision.VisionMonitor(motion_gate=False)
     n = [0]
-    m2._ask_vlm = lambda url: (n.__setitem__(0, n[0] + 1), "x")[1]
+    m2._ask_vlm = lambda url, prompt=None: (n.__setitem__(0, n[0] + 1), "x")[1]
     m2._process(frame_a)
     m2._process(frame_a)
     check("motion gate off -> always calls", n[0] == 2)
@@ -209,7 +212,7 @@ def test_error_backoff() -> None:
     try:
         m = vision.VisionMonitor(backoff_s=5.0)
 
-        def boom(url):
+        def boom(url, prompt=None):
             raise RuntimeError("server down")
 
         m._ask_vlm = boom
@@ -245,7 +248,7 @@ def test_loop_integration() -> None:
     m = vision.VisionMonitor(interval_s=0.05, backoff_s=1.0)
     calls = 0
 
-    def fake_vlm(url):
+    def fake_vlm(url, prompt=None):
         nonlocal calls
         calls += 1
         return "La stanza è vuota."
@@ -283,10 +286,160 @@ def test_loop_integration() -> None:
     check("stale summary is not injected", m2.context_line() == "")
 
 
+# --------------------------------------------------------------------------
+# Focus steering (vision_focus skill + monitor focus state)
+# --------------------------------------------------------------------------
+
+def test_focus_helpers() -> None:
+    p = vision.focus_prompt("BASE", "il cane")
+    check("focus prompt extends base", p.startswith("BASE"))
+    check("focus prompt carries the hint", "il cane" in p and "Focus" in p)
+    check("sanitize: quotes + whitespace",
+          vision.sanitize_focus('  il "cane" «del»  divano\n ') ==
+          "il cane del divano")
+    check("sanitize: cap length",
+          len(vision.sanitize_focus("x" * 500)) == vision._FOCUS_MAX_CHARS)
+    check("sanitize: blank stays empty", vision.sanitize_focus("  \n ") == "")
+
+
+def test_focus_state() -> None:
+    m = vision.VisionMonitor()
+    check("no focus initially", m.focus_line() is None)
+    check("no summary focus initially", m.summary_focus() is None)
+    m.set_focus("la porta")
+    check("focus active", m.focus_line() == "la porta")
+    check("focus forces a re-sample", m._force_sample is True)
+    m.set_focus("   ")  # empty hint ignored
+    check("empty hint ignored", m.focus_line() == "la porta")
+    m.clear_focus()
+    check("clear removes focus + forces re-sample",
+          m.focus_line() is None and m._force_sample is True)
+    m._force_sample = False
+    m.clear_focus()
+    check("clear without focus is quiet", m._force_sample is False)
+    # TTL expiry is lazy: the hint disappears on the next access.
+    m2 = vision.VisionMonitor()
+    m2.set_focus("il cane", ttl_s=0.1)
+    check("short focus active", m2.focus_line() == "il cane")
+    time.sleep(0.15)
+    check("focus expires lazily", m2.focus_line() is None)
+    check("expiry forces a generic re-sample", m2._force_sample is True)
+
+
+def test_focus_process() -> None:
+    """The focused hint reaches the VLM prompt and is recorded with the
+    summary; a forced sample bypasses the motion gate on a static scene."""
+    m = vision.VisionMonitor(motion_threshold=6.0)
+    prompts: list[str] = []
+
+    def fake(url, prompt=None):
+        prompts.append(prompt or "")
+        return "descrizione focalizzata"
+
+    m._ask_vlm = fake
+    frame = _rgb_frame(color=(100, 100, 100))
+    m._process(frame)
+    check("generic prompt first", len(prompts) == 1 and "Focus" not in prompts[0])
+    check("no summary focus for a generic sample", m.summary_focus() is None)
+
+    m._process(frame)  # identical frame -> gate holds, no call
+    check("motion gate still holds", len(prompts) == 1)
+
+    m.set_focus("il cane")
+    m._process(frame)  # identical frame, but focus forces a call
+    check("focus forces a VLM call on a static scene", len(prompts) == 2)
+    check("focused prompt carries the hint", "il cane" in prompts[1])
+    check("summary focus recorded", m.summary_focus() == "il cane")
+
+    m._process(frame)  # still focused, static scene -> gate holds again
+    check("gate resumes after the forced call", len(prompts) == 2)
+
+
+def test_focus_skill() -> None:
+    import skills
+
+    check("vision_focus skill registered on import",
+          skills.get("vision_focus") is not None)
+
+    class FakeMon:
+        """Stands in for VisionMonitor: set_focus schedules a summary."""
+        timeout_s = 2.0
+        interval_s = 0.05
+        focus_ttl_s = 90.0
+
+        def __init__(self, focused=True):
+            self._summary = ""
+            self._ts = 0.0
+            self._focus = None
+            self.focused = focused
+            self.calls = []
+
+        def latest(self):
+            return self._summary, self._ts
+
+        def summary_focus(self):
+            return self._focus
+
+        def set_focus(self, hint, ttl_s=None):
+            self.calls.append((hint, ttl_s))
+            self._focus = hint if self.focused else None
+            if self.focused:
+                self._summary = f"Descrizione focalizzata su {hint}."
+                self._ts = time.monotonic()
+
+    # no active monitor -> honest failure
+    vision.set_active_monitor(None)
+    r = skills.execute("vision_focus", {"target": "il cane"})
+    check("skill fails without a monitor",
+          not r.ok and "telecamera" in r.text, r.text)
+
+    # happy path: the focused summary comes back as follow-up material
+    mon = FakeMon()
+    vision.set_active_monitor(mon)
+    r = skills.execute("vision_focus", {"target": "il cane"})
+    check("happy: ok + followup", r.ok and r.followup)
+    check("happy: summary is the material", "il cane" in r.text, r.text)
+    check("happy: data carries kind/focus",
+          r.data.get("kind") == "vision" and r.data.get("focus") == "il cane")
+    check("happy: focus set with default ttl",
+          mon.calls and mon.calls[0] == ("il cane", 90.0), repr(mon.calls))
+
+    # ttl clamping
+    mon2 = FakeMon()
+    vision.set_active_monitor(mon2)
+    skills.execute("vision_focus", {"target": "x", "seconds": 9999})
+    check("ttl clamped to 600", mon2.calls[0][1] == 600.0, repr(mon2.calls))
+    skills.execute("vision_focus", {"target": "y", "seconds": 1})
+    check("ttl floored at 5", mon2.calls[1][1] == 5.0, repr(mon2.calls))
+
+    # empty target -> honest failure, nothing set
+    mon3 = FakeMon()
+    vision.set_active_monitor(mon3)
+    r = skills.execute("vision_focus", {"target": "   "})
+    check("empty target fails", not r.ok and not mon3.calls)
+
+    # timeout: the monitor never produces a focused summary
+    old_slack = vision._FOCUS_WAIT_SLACK_S
+    vision._FOCUS_WAIT_SLACK_S = 0.3
+    try:
+        mon4 = FakeMon(focused=False)
+        mon4.timeout_s = 0.2  # keep the fake deadline short
+        vision.set_active_monitor(mon4)
+        r = skills.execute("vision_focus", {"target": "il gatto"})
+        check("timeout: honest failure",
+              not r.ok and "telecamera" in r.text, r.text)
+        check("timeout: focus was still set", len(mon4.calls) == 1)
+    finally:
+        vision._FOCUS_WAIT_SLACK_S = old_slack
+
+    vision.set_active_monitor(None)
+
+
 def main() -> int:
     for fn in (test_helpers, test_payload, test_context_line, test_config,
                test_factory, test_on_frame_copy, test_motion_gate,
-               test_error_backoff, test_loop_integration):
+               test_error_backoff, test_loop_integration, test_focus_helpers,
+               test_focus_state, test_focus_process, test_focus_skill):
         fn()
     print()
     if FAILURES:

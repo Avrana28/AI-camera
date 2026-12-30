@@ -52,10 +52,14 @@ text-to-speech all run on the local machine.
   ringtone is playing stops it on every speaker.
 - **Camera vision** — a background monitor samples the RTSP frames every ~2 s
   and asks a vision-language model on the LAN (e.g. Qwen2.5-VL on your GPU
-  server) for a one-sentence scene summary. The summary reaches the assistant's
+  server) for a detailed scene summary (3–4 sentences: people, objects,
+  anything noteworthy). The summary reaches the assistant's
   LLM context **only after the wake word** and only while fresh (≤30 s) — the
   room is never sent to the text LLM on its own, and a cheap motion gate skips
-  the VLM while nothing changes. See [Camera vision](#camera-vision).
+  the VLM while nothing changes. The assistant can also *steer* the camera with
+  a `vision_focus` skill — point it at "the phone on the table" and get a
+  focused description instead of a bland scene dump. See
+  [Camera vision](#camera-vision).
 
 ## Repository layout
 
@@ -194,8 +198,9 @@ secrets in `python/.env` (gitignored) or your shell — never in tracked files.
 | `VISION_MAX_AGE_S` | `30.0` | Summaries older than this are never injected into the LLM context |
 | `VISION_MOTION_GATE` | `1` | Skip the VLM while the scene is unchanged (cheap thumbnail diff) |
 | `VISION_MOTION_THRESHOLD` | `6.0` | Mean pixel difference (0–255) above which the scene counts as changed |
-| `VISION_MAX_WIDTH` / `VISION_MAX_TOKENS` | `640` / `80` | Frame downscale width before upload / summary length ceiling |
+| `VISION_MAX_WIDTH` / `VISION_MAX_TOKENS` | `640` / `200` | Frame downscale width before upload / summary length ceiling (200 tokens leaves room for the 3–4 sentence description; lower it for terser replies) |
 | `VISION_TIMEOUT_S` / `VISION_BACKOFF_S` | `25` / `30` | VLM request timeout / pause after a failure (warn once, then retry) |
+| `VISION_FOCUS_TTL_S` | `90.0` | How long a `vision_focus` hint keeps steering background summaries |
 | `HAND_STOP_HOLD_S` | `0.4` | How long a thumbs-up must be held (while ringing) to stop the ringtone |
 | `CAMERA_IP` / `CAMERA_USER` | — | Camera IP and username (default `admin`); `probe_tapo.py` |
 | `CAMERA_PASS` | — | Camera password; `probe_tapo.py`, and fallback cloud password for talkback |
@@ -364,8 +369,11 @@ whole skill system off. Unit tests: `python/.venv/bin/python test_skills.py`.
 The assistant can *see* the room — without spying on it. A background monitor
 (`python/vision.py`) taps the same RTSP frames the hand detector already
 receives (no second connection), samples them every `VISION_INTERVAL_S`
-(default 2 s), and asks a vision-language model on the LAN for a one-sentence
-Italian description of the scene.
+(default 2 s), and asks a vision-language model on the LAN for a detailed
+Italian description of the scene — 3–4 sentences covering how many people are
+present and what they're doing, the main objects and furniture, and anything
+noteworthy (someone entering or leaving, moved objects, pets, open
+doors/windows).
 
 **Privacy gate:** summaries are produced in the background, but they reach the
 text LLM **only after the wake word fires** — the worker prepends the latest
@@ -379,6 +387,15 @@ skips the VLM entirely while the scene is unchanged — a static room costs
 nothing after the first summary. Frames are downscaled to 640 px-wide JPEGs
 before upload; on VLM failure the monitor warns once, backs off for
 `VISION_BACKOFF_S`, and never blocks the main loop.
+
+**Focus steering:** the assistant can call the `vision_focus` skill to say
+*what* to look for ("il telefono sul tavolino"). The monitor forces one
+re-sample even when the scene is static, appends the hint to the VLM prompt
+(`Focus della conversazione: «…»`), and keeps it active for
+`VISION_FOCUS_TTL_S` (default 90 s) so later background summaries stay
+on-topic. The skill waits for that focused summary and hands it to the model
+as follow-up material, so the user gets an answer about the thing they asked
+about — not a bland description of unimportant things.
 
 The VLM endpoint is any OpenAI-compatible server with image support — by
 default `http://192.168.1.50:8080/v1`, a llama.cpp router on your GPU server

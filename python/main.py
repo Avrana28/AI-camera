@@ -28,9 +28,10 @@ TTS_ENABLED, TTS_TARGET, TTS_VOICE, TIMERS_ENABLED, TIMERS_MAX,
 TIMER_SOUND, CAMERA_IP, CAMERA_USER, CAMERA_PASS, ...).
 
 Vision: python/vision.py samples the camera every ~2 s and asks a VLM on the
-LAN for a one-sentence scene summary; it is injected into the LLM context
-only after the wake word (VISION_ENABLED=0 disables it, VISION_URL /
-VISION_MODEL point at the VLM server).
+LAN for a detailed scene summary (3-4 sentences: people, objects, anything
+noteworthy); it is injected into the LLM context only after the wake word
+(VISION_ENABLED=0 disables it, VISION_URL / VISION_MODEL point at the VLM
+server).
 """
 
 import ctypes
@@ -51,10 +52,11 @@ import numpy as np
 import skills  # skills harness (python/skills.py); skill modules self-register
 
 try:
-    from vision import monitor_from_env  # camera scene summaries (python/vision.py)
+    from vision import monitor_from_env, set_active_monitor  # python/vision.py
 except ImportError as exc:
     print(f"[warn] vision monitor unavailable: {exc}")
     monitor_from_env = None
+    set_active_monitor = None
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -810,27 +812,42 @@ SEARCH_SUMMARY_FALLBACK = (
 
 
 def _summarize_result(question: str, material: str,
-                      history: list | None = None) -> str:
-    """One-shot follow-up call: turn skill *material* (search results) into
-    a short spoken answer.  Returns "" on any failure so the caller can
-    fall back to an honest message; never parses skills from the summary
-    (no recursion — the summary is final spoken text)."""
-    prompt = (
-        "The user asked: " + question + "\n\n"
-        "You searched the web and got these results:\n" + material + "\n\n"
-        "Summarise the results for the user in Italian, conversationally: "
-        "2-4 sentences, more only if the user asked for details. Name the "
-        "source when it adds credibility. Do NOT read out URLs. If the "
-        "results do not answer the question, say so honestly."
-    )
+                      history: list | None = None,
+                      kind: str = "web", focus: str = "") -> str:
+    """One-shot follow-up call: turn skill *material* (web search results,
+    camera descriptions) into a short spoken answer.  Returns "" on any
+    failure for web material so the caller can fall back to an honest
+    message; camera material is already spoken-ready Italian prose and is
+    returned as-is instead.  Never parses skills from the summary (no
+    recursion — the summary is final spoken text)."""
+    if kind == "vision":
+        prompt = (
+            "The user asked: " + question + "\n\n"
+            "You asked the camera to focus on: " + focus + "\n"
+            "The camera reports:\n" + material + "\n\n"
+            "Answer the user in Italian, conversationally, based on this "
+            "description: 1-3 sentences, directly answering the question "
+            "when the description covers it; skip details unrelated to the "
+            "question. If the description does not answer the question, "
+            "say so honestly."
+        )
+    else:
+        prompt = (
+            "The user asked: " + question + "\n\n"
+            "You searched the web and got these results:\n" + material + "\n\n"
+            "Summarise the results for the user in Italian, conversationally: "
+            "2-4 sentences, more only if the user asked for details. Name the "
+            "source when it adds credibility. Do NOT read out URLs. If the "
+            "results do not answer the question, say so honestly."
+        )
     try:
         summary = ask_llm(prompt, history)
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] follow-up summarisation failed: {exc}")
-        return ""
+        summary = ""
     summary = " ".join((summary or "").split())
     if not summary:
-        return ""
+        return material if kind == "vision" else ""
     call = skills.parse_skill_call(summary)
     if call:  # summary smuggled in another invocation — keep only its rest
         # A mid-line "SKILL:" falls back to the bare-object parser form, so
@@ -857,9 +874,11 @@ def _dispatch_skill_call(reply: str, user_text: str,
     print(f"🛠️ skill {name} -> {'ok' if result.ok else 'FAILED'}: {result.text}")
     if not (result.ok and result.followup and result.text.strip()):
         return result.text
-    summary = _summarize_result(user_text, result.text, history_messages)
+    summary = _summarize_result(user_text, result.text, history_messages,
+                                kind=result.data.get("kind", "web"),
+                                focus=result.data.get("focus", ""))
     if summary:
-        print(f"📝 search summary: {summary}")
+        print(f"📝 summary: {summary}")
         return summary
     print("[warn] summarisation unavailable — speaking fallback")
     return SEARCH_SUMMARY_FALLBACK
@@ -1335,9 +1354,13 @@ def run(url: str) -> int:
             vision = monitor_from_env()
         if vision is not None:
             vision.start()
+            if set_active_monitor is not None:
+                # lets the vision_focus skill sample through this monitor
+                set_active_monitor(vision)
             print(f"[info] vision monitor: {vision.url} model={vision.model} "
                   f"every {vision.interval_s:.1f}s "
-                  f"(motion gate {'on' if vision.motion_gate else 'off'})")
+                  f"(motion gate {'on' if vision.motion_gate else 'off'}, "
+                  f"focus TTL {vision.focus_ttl_s:.0f}s)")
         threading.Thread(
             target=_assistant_worker, args=(clip_q, stt, tts, speaking, vision),
             daemon=True, name="assistant"
@@ -1486,6 +1509,8 @@ def run(url: str) -> int:
         print("\nInterrupted.")
     finally:
         if vision is not None:
+            if set_active_monitor is not None:
+                set_active_monitor(None)
             vision.stop()
         stream.close()
         if hands is not None:

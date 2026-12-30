@@ -4,12 +4,12 @@
 skill; `main` = `c20f245`). The earlier `transcription-fix` work (§§1–10) was
 merged into main by the user.
 **Current goal (§16):** camera vision monitor — sample the RTSP frames every
-~2 s, ask a VLM on the LAN (Qwen2.5-VL on the gpu-server) for a one-sentence
-scene summary, and inject it into the assistant's context **only after the
-wake word** so the room is never monitored on its own.
+~2 s, ask a VLM on the LAN (Qwen2.5-VL on the gpu-server) for a detailed
+scene summary (3–4 sentences), and inject it into the assistant's context
+**only after the wake word** so the room is never monitored on its own.
 
 **Working tree:** dirty — §16 work complete (new `python/vision.py` +
-`python/test_vision.py`, `python/main.py` wiring, docs). Unit suites: 41
+`python/test_vision.py`, `python/main.py` wiring, docs). Unit suites: 73
 vision checks + 162 skills checks pass. Server side: VLM weights + preset in
 place; the first live check passed on Vulkan but then **froze the box** (host
 RAM exhaustion — see §16 "Incident & ROCm rebuild"); llama.cpp was rebuilt with
@@ -621,8 +621,8 @@ hand detection (no second RTSP connection).
   → `[Contesto telecamera — {age}s fa] {summary}` or "" when stale/missing.
   `_tick` requests a frame (≤1.5 s wait); `_process` applies the motion gate,
   JPEG-encodes (PIL, ≤640 px wide, q85) and POSTs an OpenAI vision payload
-  (`content: [text, image_url]`, Italian one-sentence prompt, ≤80 tokens,
-  temp 0.1) to `VISION_URL` (default `http://192.168.1.50:8080/v1`, model
+  (`content: [text, image_url]`, detailed Italian prompt — 3–4 sentences,
+  ≤200 tokens, temp 0.1) to `VISION_URL` (default `http://192.168.1.50:8080/v1`, model
   `qwen2.5-vl-7b`). On failure: warn once + `VISION_BACKOFF_S` pause (default
   30 s); never crashes or blocks the main loop. Config via env vars (read per
   instance; constructor args override) + `monitor_from_env()` factory.
@@ -737,14 +737,33 @@ images-of-people). Net: person + gesture + object recognition all functional;
 tuning opportunities are the empty-room phrasing and screen-reflection
 miscounts, not the plumbing.
 
+**Focus steering (new, uncommitted):** the assistant LLM can steer what the
+camera looks at, so summaries describe what matters in the conversation
+instead of everything. New `vision_focus(target, seconds?)` skill
+(registered by `vision.py` on import): sanitises the hint, calls
+`mon.set_focus()` — which forces one re-sample even when the scene is static
+(motion-gate bypass) and appends `Focus della conversazione: «…»` to the VLM
+prompt — then waits for the next summary carrying that exact hint and returns
+it as follow-up material (`SkillResult(text=summary, followup=True,
+data={"kind": "vision", "focus": target})`). The hint stays active for
+`VISION_FOCUS_TTL_S` (default 90 s, clamped 5–600) so background summaries
+stay on-topic; `main.py` registers the running monitor via
+`vision.set_active_monitor()` and `_summarize_result()` grew a `kind="vision"`
+path that answers the user's question from the camera description (falls back
+to the raw summary when the LLM is down). Live-verified end-to-end:
+`vision_focus("il telefono sul tavolino")` → 5.4 s, focused description of
+the black phone on the table; the follow-up summariser answered "com'è il
+telefono?" with *"Il telefono è nero e sta sul tavolino, accanto a un
+contenitore bianco…"*.
+
 **Files (uncommitted on `vision` — commit awaits user OK):**
 
 | file | change |
 |------|--------|
-| `python/vision.py` | new — vision monitor: sampling thread, motion gate, VLM client, context line |
-| `python/main.py` | vision wiring: factory in `run()`, frame feed, post-wake context injection, system-prompt note, cleanup |
-| `python/test_vision.py` | new — 41 offline checks |
-| `README.md` | Features bullet, layout rows, `VISION_*` env rows, new "Camera vision" section |
+| `python/vision.py` | new — vision monitor: sampling thread, motion gate, VLM client, context line, focus steering + `vision_focus` skill |
+| `python/main.py` | vision wiring: factory in `run()`, frame feed, post-wake context injection, system-prompt note, monitor registration, vision follow-up summarisation, cleanup |
+| `python/test_vision.py` | new — 73 offline checks |
+| `README.md` | Features bullet, layout rows, `VISION_*` env rows, "Camera vision" section + focus-steering paragraph |
 
 ## Verification done
 
